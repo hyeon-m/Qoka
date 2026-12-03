@@ -55,8 +55,9 @@ export const RUN_SERVER_TOOLS: ToolDefinition[] = [
 	...RUN_TOOLS,      // run_code
 	...NOTEBOOK_TOOLS, // create_notebook / read_notebook / edit_notebook
 	FILE_TOOLS[8],     // upload_local_input (local machine -> run target); paired here with download_results
-	RESULT_TOOLS[0],   // download_results
-	// show_results (RESULT_TOOLS[1]) stays disabled - the in-app viewer is gone.
+	RESULT_TOOLS[0],   // download_results (any size: shared-path check, size gate, background job)
+	RESULT_TOOLS[1],   // check_download_results (status of a background download)
+	// show_results (RESULT_TOOLS[2]) stays disabled - the in-app viewer is gone.
 	...PROJECT_TOOLS,  // list_run_outputs, save_results_to_project
 	...FIGURE_TOOLS,   // save_figure (writes a figure to .qoka/figures, no run_code scaffolding)
 ];

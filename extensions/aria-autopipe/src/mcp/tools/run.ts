@@ -635,9 +635,10 @@ export const RUN_TOOLS: ToolDefinition[] = [
 					lines.push('Do NOT read these files off the server and write them again yourself - they are already local.');
 					lines.push(...describeOpenedResults(shown));
 					if (skipped.length) {
-						lines.push(`These are too large to copy back automatically (over ${humanSize(MAX_COPY_BYTES)}) and are still on the server: ${skipped.join(', ')}.`
+						lines.push(`These are too large to copy back automatically (over ${humanSize(MAX_COPY_BYTES)}) and are still on the server${resolvedDir ? ` in ${resolvedDir}` : ''}: ${skipped.join(', ')}.`
 							+ ` You MUST tell the user about them and ASK whether to download them - do not decide for them, and do not stay silent about them.`
-							+ ` If they say yes, use download_results (qoka-run MCP) with the run directory ${resolvedDir || 'reported above'}; it may take a while for a large file.`);
+							+ ` If they say yes, call download_results (qoka-run MCP) for each one with remote_path = ${resolvedDir || '<the run directory>'}/<file> and local_dir = ${savedTo}, plus confirm_large: true (they already agreed);`
+							+ ' it runs in the background with a progress notification, and check_download_results reports on it.');
 					}
 				} else if (retain === "discard") {
 					lines.push('', 'This was a throwaway run (retain=discard): the script, logs and outputs were deleted afterwards, leaving no trace. Only the stdout above remains. If the user actually wanted the code or results kept, re-run with retain=keep.');

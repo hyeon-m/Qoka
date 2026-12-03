@@ -189,6 +189,10 @@ function buildLaunch(profile: SshProfile, key: string, pyVersion: string): strin
 	return [
 		'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
 		'export MAMBA_ROOT_PREFIX="$HOME/.qoka/mamba"',
+		// Keep the user's ~/.local/lib/pythonX.Y/site-packages out of the notebook env: an old
+		// package there (e.g. python-dateutil needing `six`) shadows the env's own copy and the
+		// kernel fails to start. Inherited by the kernel and by `!pip` / `!uv pip` in cells.
+		'export PYTHONNOUSERSITE=1',
 		`NBENV="$HOME/.qoka/nbenv/${key}"`,
 		// micromamba (conda) - fetch the single static binary once if it is missing.
 		// Download the raw binary directly (no tar/bzip2): the micro.mamba.pm archive is

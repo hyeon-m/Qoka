@@ -205,7 +205,8 @@ export class SshService {
 	 */
 	async downloadFilesBase64(
 		profile: SshProfile,
-		files: Array<{ remote: string; local: string; expectedBytes?: number }>,
+		files: Array<{ remote: string; local: string; expectedBytes?: number; command?: string }>,
+		opts?: DownloadOptions,
 	): Promise<{ copied: number; errors: Array<{ remote: string; message: string }> }> {
 		if (files.length === 0) {
 			return { copied: 0, errors: [] };
@@ -214,7 +215,7 @@ export class SshService {
 		let lastErr: Error | undefined;
 		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
 			try {
-				return await this.downloadFilesBase64Once(profile, files);
+				return await this.downloadFilesBase64Once(profile, files, opts);
 			} catch (e) {
 				const err = e instanceof Error ? e : new Error(String(e));
 				lastErr = err;
@@ -229,7 +230,8 @@ export class SshService {
 
 	private downloadFilesBase64Once(
 		profile: SshProfile,
-		files: Array<{ remote: string; local: string; expectedBytes?: number }>,
+		files: Array<{ remote: string; local: string; expectedBytes?: number; command?: string }>,
+		opts?: DownloadOptions,
 	): Promise<{ copied: number; errors: Array<{ remote: string; message: string }> }> {
 		return new Promise((resolve, reject) => {
 			let cfg: ConnectConfig;
@@ -257,19 +259,36 @@ export class SshService {
 				resolve(result);
 			};
 
+			// Cancelling ends the connection: the open exec channel closes, the file
+			// being written is removed (see base64FileToDisk), and the rest are skipped.
+			const onAbort = () => { try { conn.end(); } catch { /* already closed */ } };
+			opts?.signal?.addEventListener('abort', onAbort, { once: true });
+
 			conn.on('ready', () => {
 				readyReached = true;
 				void (async () => {
 					const errors: Array<{ remote: string; message: string }> = [];
 					let copied = 0;
 					for (const file of files) {
+						if (opts?.signal?.aborted) {
+							errors.push({ remote: file.remote, message: 'cancelled' });
+							continue;
+						}
 						try {
-							await this.base64FileToDisk(conn, file.remote, file.local, file.expectedBytes);
+							await this.base64FileToDisk(conn, file.remote, file.local, file.expectedBytes, opts?.onBytes, file.command);
+							if (opts?.signal?.aborted) {
+								// The channel closed because of the cancel, which can look like a
+								// clean end when no size was known: do not keep that file.
+								try { fs.unlinkSync(file.local); } catch { /* nothing to remove */ }
+								errors.push({ remote: file.remote, message: 'cancelled' });
+								continue;
+							}
 							copied++;
 						} catch (e) {
-							errors.push({ remote: file.remote, message: (e as Error).message });
+							errors.push({ remote: file.remote, message: opts?.signal?.aborted ? 'cancelled' : (e as Error).message });
 						}
 					}
+					opts?.signal?.removeEventListener('abort', onAbort);
 					done({ copied, errors });
 				})();
 			});
@@ -297,7 +316,14 @@ export class SshService {
 	 * encoded blob) keeps memory flat, which matters because base64 inflates the
 	 * payload by ~33%.
 	 */
-	private base64FileToDisk(conn: Client, remotePath: string, localPath: string, expectedBytes?: number): Promise<void> {
+	private base64FileToDisk(
+		conn: Client, remotePath: string, localPath: string, expectedBytes?: number,
+		onBytes?: (delta: number) => void, command?: string,
+	): Promise<void> {
+		// Written under a temporary name and renamed only once it is complete and its
+		// size checked, so an interrupted download (closed window, crash, cancel)
+		// never leaves a file under the real name that looks finished.
+		const partPath = `${localPath}.part`;
 		return new Promise((resolve, reject) => {
 			try {
 				fs.mkdirSync(path.dirname(localPath), { recursive: true });
@@ -308,9 +334,12 @@ export class SshService {
 			// `base64 < file` rather than `base64 -- file`: reading stdin is universal,
 			// while the `--` end-of-options separator is not accepted by every base64
 			// implementation. A missing/unreadable file still exits non-zero.
-			conn.exec(`base64 < ${shellQuote(remotePath)}`, (err, stream) => {
+			// `command` replaces the file read with any command whose stdout is the
+			// payload (e.g. `tar -cf - dir`), still base64-encoded on the way.
+			const remoteCmd = command ? `${command} | base64` : `base64 < ${shellQuote(remotePath)}`;
+			conn.exec(remoteCmd, (err, stream) => {
 				if (err) { reject(err); return; }
-				const out = fs.createWriteStream(localPath);
+				const out = fs.createWriteStream(partPath);
 				let leftover = '';
 				let stderr = '';
 				let settled = false;
@@ -339,9 +368,16 @@ export class SshService {
 						// A partial file is worse than none: the caller would report it
 						// as copied and the user would open a truncated result.
 						try { out.destroy(); } catch { /* already closed */ }
-						try { fs.unlinkSync(localPath); } catch { /* nothing to remove */ }
+						try { fs.unlinkSync(partPath); } catch { /* nothing to remove */ }
 						reject(e);
 					} else {
+						try {
+							fs.renameSync(partPath, localPath);
+						} catch (re) {
+							try { fs.unlinkSync(partPath); } catch { /* nothing to remove */ }
+							reject(re instanceof Error ? re : new Error(String(re)));
+							return;
+						}
 						resolve();
 					}
 				};
@@ -368,6 +404,7 @@ export class SshService {
 					if (usable > 0) {
 						const decoded = Buffer.from(chunk.slice(0, usable), 'base64');
 						written += decoded.length;
+						onBytes?.(decoded.length);
 						// Respect backpressure, otherwise a fast remote fills memory with
 						// queued writes - the very thing streaming was meant to avoid.
 						if (!out.write(decoded)) {
@@ -407,6 +444,7 @@ export class SshService {
 					if (leftover) {
 						const tail = Buffer.from(leftover, 'base64');
 						written += tail.length;
+						onBytes?.(tail.length);
 						out.write(tail);
 					}
 					// ssh2 passes null when the channel closes without an exit-status
@@ -822,6 +860,14 @@ export class SshService {
 /** The spurious banner some remotes prepend to command output, with whitespace
  *  already removed so every spacing variant matches the same literal. */
 const SUCCESS_BANNER = '{"success":true}';
+
+/** Progress and cancellation for downloadFilesBase64. */
+export interface DownloadOptions {
+	/** Called with the number of decoded bytes written, as they are written. */
+	onBytes?: (delta: number) => void;
+	/** Aborting ends the connection; the file in progress is removed and the rest are skipped. */
+	signal?: AbortSignal;
+}
 
 /** Give up on a download that has received no bytes for this long. */
 const STALL_TIMEOUT_MS = 120_000;
