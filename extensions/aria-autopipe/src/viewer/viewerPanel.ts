@@ -594,16 +594,22 @@ async function handleDataFetch(url: string): Promise<unknown> {
 
 /** Run a data_source shell command against the LOCAL result file, INSIDE the
  *  local run environment where Docker lives (the same target run_code uses):
- *  Windows runs it in WSL via `wsl.exe -e sh -c`; Mac has no host Docker, so it
- *  runs inside the built-in vfkit VM over `ssh.run` (the file is visible there
- *  at /mnt/mac/...); Linux runs it directly with `sh -c` on the host. */
+ *  Mac has no host Docker, so it runs inside the built-in vfkit VM over `ssh.run`
+ *  (the file is visible there at /mnt/mac/...). Windows does the same through
+ *  Qoka's own WSL Ubuntu (file at /mnt/<drive>/...): that is the distro where Qoka
+ *  installed Docker, and starting the built-in server also starts its Docker engine.
+ *  The default WSL distro may be another one (Docker Desktop, Debian), so a bare
+ *  `wsl.exe` is only the fallback for a PC where Qoka's run environment was never set
+ *  up (or the user opted out) - starting the built-in server there would begin a
+ *  first-time Ubuntu setup just to open a file. Linux runs `sh -c` on the host. */
 async function localRun(cmd: string, timeoutMs: number): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-	if (process.platform === 'darwin') {
+	if (process.platform === 'darwin' || (process.platform === 'win32' && services().vm.hasWslRunEnv())) {
 		try {
 			const r = await builtinExec(cmd, { timeoutMs });
 			return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode };
 		} catch (err) {
-			return { stdout: '', stderr: `[qoka] could not reach the built-in run environment (vfkit): ${(err as Error).message}`, exitCode: 127 };
+			const env = process.platform === 'win32' ? 'WSL' : 'vfkit';
+			return { stdout: '', stderr: `[qoka] could not reach the built-in run environment (${env}): ${(err as Error).message}`, exitCode: 127 };
 		}
 	}
 	return new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {

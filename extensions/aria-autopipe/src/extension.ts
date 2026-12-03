@@ -226,6 +226,7 @@ export function activate(context: vscode.ExtensionContext): void {
 	// a synthetic SSH profile. Created before the shared container so tool handlers
 	// (including qoka-run's run_code) can boot it on demand via `services().vm`.
 	const vm = new VMManager(context, config);
+	vm.setWslOptedOut(!!context.globalState.get<boolean>(WSL_SKIP_KEY));
 	context.subscriptions.push({ dispose: () => vm.dispose() });
 
 	const services = {
@@ -341,6 +342,7 @@ export function activate(context: vscode.ExtensionContext): void {
 			wslSetupPhase = 'idle';
 			wslSetupPending = false;
 			void context.globalState.update(WSL_SKIP_KEY, true);
+			vm.setWslOptedOut(true);
 			void vm.stop();
 			// Release the startup loader that was held for the WSL prompt (see the early reserve in
 			// handleWindowsBuiltinLaunch) so the workbench becomes usable now that the user opted out.
@@ -367,6 +369,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		vscode.commands.registerCommand('aria.autopipe.vm.setup', async () => {
 			// User explicitly asked to set up - undo any earlier "continue without" opt-out.
 			await context.globalState.update(WSL_SKIP_KEY, false);
+			vm.setWslOptedOut(false);
 			await config.activateLocalVm();
 			// Fire-and-forget: vm.start() blocks up to 3 min waiting for SSH. The
 			// panel polls vm.status() for progress, so don't await it here or the
@@ -806,6 +809,7 @@ async function handleWindowsBuiltinLaunch(context: vscode.ExtensionContext, vm: 
 		wslLaunchDecided = true; // opted out earlier -> no prompt, let sign-in proceed
 		if (ready && hasFolder) {
 			void context.globalState.update(WSL_SKIP_KEY, false);
+			vm.setWslOptedOut(false);
 			startBuiltinVmTracked(vm);
 		} else {
 			releaseLoader(); // no WSL setup this window -> let the loader finish

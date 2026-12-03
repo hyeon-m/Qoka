@@ -210,7 +210,11 @@ function renderHtml(webview: vscode.Webview): string {
 			if (e.data.type === 'aria.viewers.list.ok') { allRows = e.data.rows || []; applyFilter(); }
 			else if (e.data.type === 'aria.viewers.list.error') $('results').innerHTML = '<div class="err">' + escapeHtml(e.data.error) + '</div>';
 			else if (e.data.type === 'aria.viewers.action.ok') toast(e.data.name + ' ' + e.data.verb + '.', false);
-			else if (e.data.type === 'aria.viewers.action.error') toast(e.data.name + ': ' + e.data.error, true);
+			else if (e.data.type === 'aria.viewers.action.error') {
+				// Put the buttons back (Install / Update / Remove) so the user can retry.
+				applyFilter();
+				toast(e.data.name + ': ' + e.data.error, true);
+			}
 		});
 		vscode.postMessage({ type: 'aria.viewers.list' });
 	</script>

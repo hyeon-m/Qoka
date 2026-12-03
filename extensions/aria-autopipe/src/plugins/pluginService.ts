@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as https from 'https';
+import * as crypto from 'crypto';
 import { spawn } from 'child_process';
 import { HubPlugin } from '../hub/apiClient';
 
@@ -62,18 +63,15 @@ export interface InstalledPlugin {
 	dir: string;
 }
 
-/** The default plugins Qoka installs on first run. Fetched from Hub so the user
- *  has every common file type covered out of the box. Names match the Hub
- *  registry entries verbatim. The first 12 are file-extension viewers; the last
- *  is a pipeline dashboard (plugin_type 'pipeline') that claims an aptaselect
- *  result directory (matched via its pipeline_match rules). PDF is intentionally
- *  absent: it is served by the built-in qoka.pdfViewer, not a plugin (see
- *  NATIVE_VIEWER_NAMES). */
+/** The default plugins Qoka installs on first run, used only while no Hub plugin carries
+ *  DEFAULT_TAG. Fetched from Hub so the user has every common file type covered out of the
+ *  box. Names match the Hub registry entries verbatim. Pipeline-specific viewers (such as
+ *  aptaselect-viewer) are not defaults: they are installed with their pipeline. PDF and
+ *  images are served by built-in viewers, not plugins (see NATIVE_VIEWER_NAMES). */
 export const DEFAULT_PLUGIN_NAMES = [
 	'bam-viewer', 'bcf-viewer', 'bed-viewer', 'cram-viewer', 'csv-viewer',
 	'fasta-viewer', 'fastq-viewer', 'gff-viewer', 'hdf5-viewer', 'image-viewer',
 	'text-viewer', 'vcf-viewer',
-	'aptaselect-viewer',
 ];
 
 /** Viewers Qoka serves natively (built-in custom editors), so they are NOT
@@ -322,7 +320,17 @@ export class PluginService {
 		const tmpFile = path.join(os.tmpdir(), `aria-${plugin.name}-${Date.now()}.tar.gz`);
 		try {
 			onProgress?.(`Downloading ${plugin.name}…`);
-			await downloadToFile(tarUrl, tmpFile);
+			try {
+				await downloadToFile(tarUrl, tmpFile);
+			} catch (err) {
+				// GitHub did not give it: the copy on qoka.org, when there is one, checked against its hash.
+				const mirror = qokaMirrorOf(plugin.github_url);
+				if (!mirror) { throw err; }
+				console.warn(`[aria-autopipe] ${plugin.name}: ${(err as Error).message}; trying ${mirror.url}`);
+				await downloadToFile(mirror.url, tmpFile);
+				const got = crypto.createHash('sha256').update(fs.readFileSync(tmpFile)).digest('hex');
+				if (got !== mirror.sha256) { throw new Error(`${plugin.name}: the copy on qoka.org does not match its checksum`); }
+			}
 
 			const targetDir = path.join(this.userPluginsDir, plugin.name);
 			// Wipe a pre-existing install so we don't end up with a mix of
@@ -452,6 +460,37 @@ function githubTarballUrl(treeUrl: string): string {
 	return `https://codeload.github.com/${owner}/${repo}/tar.gz/refs/tags/${ref}`;
 }
 
+/**
+ * Copies of Qoka's own plugins (github.com/khyeonm) on qoka.org, for when GitHub does not give them.
+ * Each is the release tag's archive (the same wrapper folder), known by its SHA-256.
+ */
+const QOKA_PLUGIN_MIRROR = 'https://qoka.org/api/plugins';
+const QOKA_PLUGIN_SHA256: Record<string, string> = {
+	'aptaselect-viewer-1.4.1': '0e56a5d54b0acdd76063634cc9c2c589fa547a2d48b1d64e7d194a9918b64dba',
+	'bam-viewer-1.5.0': 'a5248e19a82208d3a864a6dfdfa32a3e1b9c3a2aca992401bea87304f28fa155',
+	'bcf-viewer-1.4.0': '6f2d24d179bf641035dfa5dd96e48eff5b13596e1c1fb6d1e4108d13484fb4fb',
+	'bed-viewer-1.4.2': '4757ec86dc363104f69581bb959103ad3e00e53cd0f3f6683bc0f53ec14e8e02',
+	'cram-viewer-1.4.1': '306757ecd8a52f1aec7f6d151bc2155c6e286a79d1ec731b88ec797d1848ecfd',
+	'csv-viewer-1.1.1': 'fdf8f4190118c2b15d55d9fb24b242ba62cf5a3f75d95b0160cbdaac72fc4985',
+	'fasta-viewer-1.6.0': 'bf0fd346853708654024df34898dc7c533cf5e9f81e04fce3ddc88713a4b591e',
+	'fastq-viewer-1.1.1': '02019674c73b1b858bd042110c8bf9f19b81471c7a8244e16d8882200b0d8711',
+	'gff-viewer-1.4.2': '8b2d21ebabe93c731dcb39824807542429b2395798bb5f8ba94e2f30b9a243b1',
+	'hdf5-viewer-2.1.1': 'e7e238652a5934d9c0ef83180d4258bbd9354755fdd97d3353b16a2c8ccf44d0',
+	'hdf5-viewer-2.1.2': '12bbd1815269518c5750bda1030ad4f0247df960bfa734ade9000837fb3ea7c0',
+	'image-viewer-1.0.1': '771eb6d9da0a4b4cb8513bfd1a3901c63b1f3bdb2333f9a4cd56e6944abc8c61',
+	'pdf-viewer-1.2.0': '745c9fe1c874f0958efe2fd5cfa1a812bc5b65260d64fee6e5fbe4c559bb45c6',
+	'text-viewer-1.1.1': '58d5ab275b0f2a1725c68e260147dc81b3538dfe6b3026219457ab0583cf6328',
+	'vcf-viewer-1.4.1': '8353947af2023da0a90b3d9e9d49c22274bddd6d783cdf90320a5d6da66ba809',
+};
+
+function qokaMirrorOf(treeUrl: string): { url: string; sha256: string } | undefined {
+	const m = String(treeUrl || '').match(/^https:\/\/github\.com\/khyeonm\/([A-Za-z0-9-]+)(?:\/tree)?\/v(\d+\.\d+\.\d+)\/?$/);
+	if (!m) { return undefined; }
+	const file = `${m[1]}-${m[2]}`;
+	const sha256 = QOKA_PLUGIN_SHA256[file];
+	return sha256 ? { url: `${QOKA_PLUGIN_MIRROR}/${file}.tar.gz`, sha256 } : undefined;
+}
+
 function downloadToFile(url: string, dest: string): Promise<void> {
 	return new Promise((resolve, reject) => {
 		const file = fs.createWriteStream(dest);
@@ -460,11 +499,20 @@ function downloadToFile(url: string, dest: string): Promise<void> {
 			try { fs.unlinkSync(dest); } catch { /* ignore */ }
 			reject(err);
 		};
+		let failed = false;
+		const fail = (err: Error) => {
+			if (failed) { return; }
+			failed = true;
+			onError(err);
+		};
 		const fetch = (u: string, redirectsLeft: number) => {
-			https.get(u, (res) => {
+			const req = https.get(u, (res) => {
+				res.on('error', fail);
+				res.on('aborted', () => fail(new Error(`Download interrupted (${u})`)));
 				if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+					res.resume();
 					if (redirectsLeft <= 0) {
-						onError(new Error(`Too many redirects (${url})`));
+						fail(new Error(`Too many redirects (${url})`));
 						return;
 					}
 					const next = res.headers.location.startsWith('http')
@@ -474,12 +522,17 @@ function downloadToFile(url: string, dest: string): Promise<void> {
 					return;
 				}
 				if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-					onError(new Error(`HTTP ${res.statusCode} for ${u}`));
+					res.resume();
+					fail(new Error(`HTTP ${res.statusCode} for ${u}`));
 					return;
 				}
 				res.pipe(file);
-				file.on('finish', () => file.close(() => resolve()));
-			}).on('error', onError);
+				file.on('finish', () => file.close(() => { if (!failed) { resolve(); } }));
+			});
+			req.on('error', fail);
+			// No data for 30 s (a stalled or unreachable host) fails the download, so the
+			// caller can fall back to the qoka.org copy instead of waiting forever.
+			req.setTimeout(30_000, () => req.destroy(new Error(`Download timed out (${u})`)));
 		};
 		fetch(url, 10);
 	});

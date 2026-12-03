@@ -120,6 +120,28 @@ export class VMManager {
 	lastError(): string | undefined { return this._error; }
 	progress(): { message: string; pct?: number } | undefined { return this._progress; }
 
+	/** Windows: set from the "Continue without the run environment" choice (and cleared by
+	 *  "Set up now"), so read-only callers can respect that opt-out without the extension context. */
+	private wslOptedOut = false;
+	setWslOptedOut(v: boolean): void { this.wslOptedOut = v; }
+
+	/** Windows: may a caller start the built-in server just to RUN something (the result
+	 *  viewer reading a file), without that turning into a first-time setup? True when it is
+	 *  already up, or when a past Qoka setup created its Ubuntu account (wsl-account.json)
+	 *  and the user has not opted out since. Synchronous and read-only: never probes WSL,
+	 *  installs or starts anything. False elsewhere (the Mac/Linux VM has no such case). */
+	hasWslRunEnv(): boolean {
+		if (process.platform !== 'win32') { return false; }
+		if (this._status === 'ready' || this._status === 'booting') { return true; }
+		if (this.wslOptedOut) { return false; }
+		try {
+			const rec = JSON.parse(fs.readFileSync(this.wslAccountFile, 'utf8')) as { user?: unknown };
+			return typeof rec.user === 'string' && rec.user !== '' && rec.user !== 'root';
+		} catch {
+			return false;
+		}
+	}
+
 	/** Windows: is the WSL built-in environment already set up (engine + a registered
 	 *  Ubuntu + a created account)? A quick, INSTALL-FREE probe. Used to decide whether
 	 *  to auto-start for a user who previously skipped setup - we start only when it is
