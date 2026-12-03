@@ -150,7 +150,9 @@ export class VcsService {
 		// (CLAUDE.md, AGENTS.md, .mcp.json, .claude/, ...) are the user's to version or ignore.
 		// Keep in step with aria-autopipe's GITIGNORE_ENTRIES.
 		// loops/: each loop's results + its code/ (the Loops tab's own per-iteration git repo).
-		const entries = ['.qoka/', 'data/', 'results/', 'loops/', '/README.md'];
+		// .venv*/: a tool venv the assistant made in the project (e.g. .venv-cellman for a
+		// skill that runs on this computer) - hundreds of MB of binaries, never source.
+		const entries = ['.qoka/', 'data/', 'results/', 'loops/', '/README.md', '.venv*/'];
 		const gitignorePath = path.join(workspacePath, '.gitignore');
 		let existing = '';
 		try { existing = fs.readFileSync(gitignorePath, 'utf8'); } catch { /* no file yet */ }

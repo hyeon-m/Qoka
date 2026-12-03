@@ -271,7 +271,9 @@ export function setUpQokaProjectNow(): void {
  *  or ignore. Mirrors aria-vcs's list. */
 // loops/ holds each loop's results (regenerable) and code/, which is the Loops tab's OWN git repo
 // (one commit per iteration); tracking it from the project repo would only record an empty gitlink.
-const GITIGNORE_ENTRIES = ['.qoka/', 'data/', 'results/', 'loops/', '/README.md'];
+// .venv*/: a tool venv made in the project (e.g. .venv-cellman for a skill that runs on this
+// computer, allowed by the Qoka shell hook) - hundreds of MB of binaries, never source.
+const GITIGNORE_ENTRIES = ['.qoka/', 'data/', 'results/', 'loops/', '/README.md', '.venv*/'];
 
 /** Lines an older Qoka (<= 0.4.18) added to a project's .gitignore that it no longer
  *  creates, in the order it wrote them. */

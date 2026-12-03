@@ -88,10 +88,15 @@ INPUT="$(cat)"
 if command -v jq >/dev/null 2>&1; then
     COMMAND="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""')"
 else
+    # No jq (e.g. a stock Mac): read the JSON string value WITH its escapes, so a
+    # command holding quotes ("python -c \\"x\\"; pip list") is read in full rather
+    # than cut at the first quote, then undo the JSON escapes that matter here.
     COMMAND="$(printf '%s' "$INPUT" \\
-        | grep -oE '"command"[[:space:]]*:[[:space:]]*"[^"]*"' \\
+        | grep -oE '"command"[[:space:]]*:[[:space:]]*"([^"\\\\]|\\\\.)*"' \\
         | head -1 \\
-        | sed 's/.*"command"[[:space:]]*:[[:space:]]*"\\(.*\\)"$/\\1/')"
+        | sed -e 's/^"command"[[:space:]]*:[[:space:]]*"//' -e 's/"$//' \\
+              -e 's/\\\\n/\\
+/g' -e 's/\\\\t/ /g' -e 's/\\\\"/"/g' -e 's/\\\\\\\\/\\\\/g')"
 fi
 
 # Empty command (rare - Claude Code occasionally emits empty payloads
@@ -121,13 +126,38 @@ CODE_ROUTE=0
 
 # Step 0: running or CHECKING code in Codex's own shell inspects the WRONG
 # environment (not the Qoka run env), so hard-deny it and redirect to run_code.
-if printf '%s' "\${COMMAND}" | grep -qE '(^|[^a-zA-Z0-9_/])(python3?|Rscript|node)([[:space:]]+-[cme]|[[:space:]]+[^[:space:]]*\\.(py|R|r|js))'; then DENY=1; CODE_ROUTE=1; fi
-if [ "\${DENY}" -eq 0 ] && printf '%s' "\${COMMAND}" | grep -qE '(^|[^a-zA-Z0-9_/])pip3?[[:space:]]+(install|show|list|freeze|uninstall)'; then DENY=1; CODE_ROUTE=1; fi
-if [ "\${DENY}" -eq 0 ] && printf '%s' "\${COMMAND}" | grep -qE '(^|[^a-zA-Z0-9_/])(conda|mamba|micromamba)[[:space:]]+(install|list|run|create|remove|search)'; then DENY=1; CODE_ROUTE=1; fi
-if [ "\${DENY}" -eq 0 ] && printf '%s' "\${COMMAND}" | grep -qE '(^|[^a-zA-Z0-9_/])uv[[:space:]]+(pip|run|add)'; then DENY=1; CODE_ROUTE=1; fi
-if [ "\${DENY}" -eq 0 ] && printf '%s' "\${COMMAND}" | grep -qE '(^|[^a-zA-Z0-9_/])(which|jupyter)[[:space:]]'; then DENY=1; CODE_ROUTE=1; fi
+# A command can chain several steps (&&, ||, ;, |, newlines), so each step is
+# checked on its own: one allowed step must not carry an unqualified "pip install"
+# through with it.
+#
+# Exception - a project-local TOOL venv named explicitly, .venv-<name> (e.g.
+# .venv-cellman): a skill that must run on THIS computer (CeLLMan's helper.py)
+# keeps its own venv in the project, so creating it, installing into it and running
+# its python is intended, not a check of the wrong environment. A step is allowed
+# when it names that venv as the interpreter / target (uv venv, python -m venv,
+# --python / -p, VIRTUAL_ENV=, .venv-x/bin/python, .venv-x\\Scripts\\python.exe), or
+# when an earlier step activated it (source .venv-x/bin/activate, export
+# VIRTUAL_ENV=.venv-x). A bare python / pip / which with no venv named stays blocked.
+VENV_QUAL_RE='(uv[[:space:]]+venv[[:space:]]+([^[:space:]]+[[:space:]]+)*[^[:space:]]*\\.venv-[A-Za-z0-9_.-]+|-m[[:space:]]+venv[[:space:]]+([^[:space:]]+[[:space:]]+)*[^[:space:]]*\\.venv-[A-Za-z0-9_.-]+|(--python|-p)[=[:space:]]+[^[:space:]]*\\.venv-[A-Za-z0-9_.-]+|VIRTUAL_ENV=[^[:space:]]*\\.venv-[A-Za-z0-9_.-]+|\\.venv-[A-Za-z0-9_.-]+[/\\\\]+(bin|Scripts)[/\\\\]+(python|pip|uv))'
+VENV_ACTIVATE_RE='((source|\\.)[[:space:]]+[^[:space:]]*\\.venv-[A-Za-z0-9_.-]+[/\\\\]+(bin|Scripts)[/\\\\]+activate|export[[:space:]]+VIRTUAL_ENV=[^[:space:]]*\\.venv-[A-Za-z0-9_.-]+)'
+VENV_ACTIVE=0
+STEPS="$(printf '%s\\n' "\${COMMAND}" | awk '{ gsub(/&&|\\|\\||;|\\|/, "\\n"); print }')"
+while IFS= read -r STEP; do
+    [ -z "\${STEP}" ] && continue
+    if printf '%s' "\${STEP}" | grep -qE "\${VENV_ACTIVATE_RE}"; then VENV_ACTIVE=1; continue; fi
+    STEP_CODE=0
+    if printf '%s' "\${STEP}" | grep -qE '(^|[^a-zA-Z0-9_/])(python3?|Rscript|node)([[:space:]]+-[cme]|[[:space:]]+[^[:space:]]*\\.(py|R|r|js))'; then STEP_CODE=1; fi
+    if printf '%s' "\${STEP}" | grep -qE '(^|[^a-zA-Z0-9_/])pip3?[[:space:]]+(install|show|list|freeze|uninstall)'; then STEP_CODE=1; fi
+    if printf '%s' "\${STEP}" | grep -qE '(^|[^a-zA-Z0-9_/])(conda|mamba|micromamba)[[:space:]]+(install|list|run|create|remove|search)'; then STEP_CODE=1; fi
+    if printf '%s' "\${STEP}" | grep -qE '(^|[^a-zA-Z0-9_/])uv[[:space:]]+(pip|run|add)'; then STEP_CODE=1; fi
+    if printf '%s' "\${STEP}" | grep -qE '(^|[^a-zA-Z0-9_/])(which|jupyter)[[:space:]]'; then STEP_CODE=1; fi
+    [ "\${STEP_CODE}" -eq 0 ] && continue
+    if [ "\${VENV_ACTIVE}" -eq 1 ] && ! printf '%s' "\${STEP}" | grep -qE '(^|[^a-zA-Z0-9_/])(conda|mamba|micromamba)[[:space:]]'; then continue; fi
+    if printf '%s' "\${STEP}" | grep -qE "\${VENV_QUAL_RE}"; then continue; fi
+    DENY=1; CODE_ROUTE=1; break
+done <<< "\${STEPS}"
 if [ "\${CODE_ROUTE}" -eq 1 ]; then
-    DENY_REASON="Running or checking code in this shell is blocked - this shell is NOT the Qoka run environment where the user code runs, so the result would be wrong. Use the Qoka MCP tools instead: call get_workspace_info to confirm the active run connection (call start_server if it is not reachable), then run_code for a quick script (e.g. a python that imports a package to check it), create_notebook for a cell-by-cell notebook, or execute_pipeline for a long reproducible pipeline. Do NOT retry this command in the shell."
+    DENY_REASON="Running or checking code in this shell is blocked - this shell is NOT the Qoka run environment where the user code runs, so the result would be wrong. Use the Qoka MCP tools instead: call get_workspace_info to confirm the active run connection (call start_server if it is not reachable), then run_code for a quick script (e.g. a python that imports a package to check it), create_notebook for a cell-by-cell notebook, or execute_pipeline for a long reproducible pipeline. Do NOT retry this command in the shell. Only a skill that must run on THIS computer (e.g. CeLLMan) may use a project-local tool venv named explicitly: uv venv .venv-<tool>, then uv pip install --python .venv-<tool> ..., and run .venv-<tool>/bin/python (Windows: .venv-<tool>\\Scripts\\python.exe)."
 fi
 
 # Existing credential-leak denials (only when a code-route deny did not fire).
