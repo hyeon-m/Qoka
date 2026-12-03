@@ -162,6 +162,38 @@ for _signame in ("SIGTERM", "SIGHUP"):
     except Exception:
         pass
 
+# In plain Jupyter a failed "!cmd" (non-zero exit) prints nothing extra and the cell
+# still ends with a check mark, so a failed "!uv pip install" is easy to miss and the
+# next cell dies with "No module named ...". Wrap IPython's system() so a non-zero
+# exit adds one stderr line naming the command and its exit code. The cell's own
+# result is unchanged (Jupyter semantics: "!grep" with no match is not an error).
+# Runs silently BEFORE the iopub/shell reader threads start, so it cannot mix with
+# a cell's messages; any failure here is ignored (the kernel works without it).
+_QOKA_KERNEL_SETUP = r"""
+def __qoka_patch_system():
+    import sys
+    ip = get_ipython()
+    if ip is None or getattr(ip, "_qoka_system_patched", False):
+        return
+    _orig = ip.system
+    def system(cmd):
+        r = _orig(cmd)
+        code = ip.user_ns.get("_exit_code", 0)
+        if code:
+            short = cmd if len(cmd) <= 120 else cmd[:117] + "..."
+            print("[Qoka] shell command failed (exit code %s): !%s" % (code, short), file=sys.stderr)
+        return r
+    ip.system = system
+    ip._qoka_system_patched = True
+__qoka_patch_system()
+del __qoka_patch_system
+"""
+try:
+    kc.execute_interactive(_QOKA_KERNEL_SETUP, silent=True, store_history=False,
+                           output_hook=lambda _m: None, timeout=30)
+except Exception:
+    pass
+
 _ready_evt.set()  # kernel is up - stand the startup watchdog down
 emit({"type": "ready"})
 

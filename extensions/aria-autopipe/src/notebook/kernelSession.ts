@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
-import { resolveRunTarget } from '../runtime/builtinServer';
+import { resolveRunTarget, syncBuiltinClock } from '../runtime/builtinServer';
 import { services } from '../common/services';
 import { SshProfile } from '../common/types';
 import { PersistentChannel } from '../ssh/sshService';
@@ -63,8 +63,16 @@ export class KernelSession {
 		return Promise.race([this.starting, this.disposedSignal]);
 	}
 
+	/** Before each cell on the built-in VM: put the guest clock back in step with the
+	 *  host (it lags after the host sleeps, and a kernel can live across that). */
+	async syncClock(): Promise<void> {
+		if (this.builtInProfile) { await syncBuiltinClock(this.builtInProfile); }
+	}
+	private builtInProfile: SshProfile | undefined;
+
 	private async start(): Promise<void> {
 		const { profile, isBuiltIn } = await resolveRunTarget();
+		this.builtInProfile = isBuiltIn ? profile : undefined;
 		this.targetLabel = isBuiltIn ? (process.platform === 'win32' ? 'Local (WSL)' : process.platform === 'darwin' ? 'Local (vfkit)' : 'Local (VM)') : `SSH: ${profile.host}`;
 		const key = envKey(this.workspaceRoot, this.notebookPath);
 		const pyVersion = await this.readNotebookPython();

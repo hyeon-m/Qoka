@@ -93,6 +93,28 @@ export async function builtinExec(command: string, opts?: RunOptions): Promise<S
  * /mnt mount is available (built-in on Windows/WSL) or results must be
  * SFTP-copied back (a remote SSH host). Throws when nothing is selected.
  */
+/** The macOS (vfkit) and Linux (QEMU) built-in VMs keep their OWN clock, and it falls
+ *  behind whenever the host sleeps - nothing in the guest resyncs it. A guest clock
+ *  that lags the host breaks things that compare times across the shared project
+ *  folder: meson stops a source build with "Clock skew detected" (the host-written
+ *  files look like they come from the future), make rebuilds endlessly, TLS can
+ *  reject certificates. So set the guest clock from the host before work starts.
+ *  The guest user has passwordless sudo (cloud-init). Throttled to once a minute;
+ *  best effort - a failure never blocks the run. WSL shares the Windows clock, so
+ *  Windows is skipped. */
+const CLOCK_SYNC_INTERVAL_MS = 60_000;
+let lastClockSync = 0;
+export async function syncBuiltinClock(profile: SshProfile): Promise<void> {
+	if (process.platform === 'win32') { return; }
+	if (Date.now() - lastClockSync < CLOCK_SYNC_INTERVAL_MS) { return; }
+	lastClockSync = Date.now();
+	try {
+		const { ssh } = services();
+		const epoch = (Date.now() / 1000).toFixed(3);
+		await ssh.run(profile, `sudo -n date -u -s @${epoch} >/dev/null 2>&1 || true`, { timeoutMs: 10000 });
+	} catch { /* best effort */ }
+}
+
 export async function resolveRunTarget(): Promise<{ profile: SshProfile; isBuiltIn: boolean }> {
 	const { config } = services();
 	if (config.isLocalVmActive()) {
@@ -107,6 +129,7 @@ export async function resolveRunTarget(): Promise<{ profile: SshProfile; isBuilt
 				throw new Error('The built-in server is not reachable (it was restarted but still refused the connection). Open the Settings tab to check its status.');
 			}
 		}
+		await syncBuiltinClock(ep);
 		return { profile: ep, isBuiltIn: true };
 	}
 	const profile = config.activeProfile();

@@ -171,6 +171,8 @@ export class NotebookKernel {
 			}
 		}
 
+		await session.syncClock();
+
 		return await new Promise<boolean>((resolve) => {
 			const id = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 			let stream: { out: vscode.NotebookCellOutput; name: 'stdout' | 'stderr'; text: string } | undefined;
