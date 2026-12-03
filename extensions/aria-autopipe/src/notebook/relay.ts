@@ -26,6 +26,7 @@
  *     { "type": "status",  "id", "state": "busy"|"idle" }
  *     { "type": "reply",   "id", "status": "ok"|"error", "count" }
  *     { "type": "fatal",   "error" }
+ *     { "type": "died",    "id", "exitcode" }   (the kernel process ended on its own; the relay then exits)
  *
  * Kept dependency-light (stdlib + jupyter_client + ipykernel) so it installs fast
  * into a per-project micromamba (conda) env.
@@ -142,6 +143,10 @@ except Exception as e:
 # lingers on the remote and a fresh restart starts clean.
 def _shutdown(*_a):
     try:
+        _quiet["on"] = True  # defined below; set before the kernel is taken down
+    except Exception:
+        pass
+    try:
         kc.stop_channels()
     except Exception:
         pass
@@ -233,6 +238,42 @@ def shell_loop():
 threading.Thread(target=iopub_loop, daemon=True).start()
 threading.Thread(target=shell_loop, daemon=True).start()
 
+# Watch the kernel process. If it ends on its own (e.g. the OOM killer sends SIGKILL),
+# no execute_reply ever arrives, so without this the running cell would wait forever
+# with no message. Report how it ended and exit so the controller can tell the user.
+# Paused while the relay itself restarts or shuts the kernel down.
+_quiet = {"on": False}
+
+def _kernel_exitcode():
+    try:
+        prov = getattr(km, "provisioner", None)
+        proc = getattr(prov, "process", None) if prov is not None else None
+        if proc is None:
+            proc = getattr(km, "kernel", None)
+        return proc.poll() if proc is not None else None
+    except Exception:
+        return None
+
+def watchdog_loop():
+    while True:
+        time.sleep(2)
+        if _quiet["on"]:
+            continue
+        try:
+            alive = km.is_alive()
+        except Exception:
+            continue
+        if alive or _quiet["on"]:
+            continue
+        emit({"type": "died", "id": cur(), "exitcode": _kernel_exitcode()})
+        try:
+            kc.stop_channels()
+        except Exception:
+            pass
+        os._exit(3)
+
+threading.Thread(target=watchdog_loop, daemon=True).start()
+
 def _handle_cmd(cmd):
     ct = cmd.get("type")
     try:
@@ -258,13 +299,19 @@ def _handle_cmd(cmd):
         except Exception:
             pass
     elif ct == "restart":
+        _quiet["on"] = True
         try:
             km.restart_kernel(now=True)
             kc.wait_for_ready(timeout=180)
             emit({"type": "ready"})
         except Exception as e:
             emit({"type": "fatal", "error": "restart failed: %s" % e})
-    return ct == "shutdown"
+        finally:
+            _quiet["on"] = False
+    if ct == "shutdown":
+        _quiet["on"] = True
+        return True
+    return False
 
 # Read commands as RAW bytes from fd 0 (os.read), NOT sys.stdin.readline(): over a
 # remote SSH exec channel Python's text-mode stdin buffering can hold a small,
@@ -293,6 +340,7 @@ while not _stop:
             _stop = True
             break
 
+_quiet["on"] = True
 try:
     kc.stop_channels()
 except Exception:

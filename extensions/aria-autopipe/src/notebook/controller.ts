@@ -5,7 +5,7 @@
 
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { KernelSession, RelayEvent } from './kernelSession';
+import { KernelRestartedError, KernelSession, RelayEvent } from './kernelSession';
 import { services } from '../common/services';
 
 /**
@@ -157,6 +157,11 @@ export class NotebookKernel {
 				this.controller.detail = session.targetLabel;
 				await exec.clearOutput(); // drop the setup notice before the real output
 			} catch (e) {
+				if (e instanceof KernelRestartedError || session.isDisposed) {
+					await exec.replaceOutputItems([vscode.NotebookCellOutputItem.stdout('Stopped: the kernel was restarted.\n')], setupOut);
+					exec.end(false, Date.now());
+					return false;
+				}
 				const err = e instanceof Error ? e : new Error(String(e));
 				await exec.replaceOutputItems([vscode.NotebookCellOutputItem.error(err)], setupOut);
 				exec.end(false, Date.now());
@@ -180,8 +185,18 @@ export class NotebookKernel {
 				if (e.id !== id) { return; }
 				chain = chain.then(() => this.handleEvent(e, exec, () => stream, s => { stream = s; }, finish)).catch(() => { /* keep chain alive */ });
 			});
-			// Safety: if the kernel dies mid-cell, don't hang.
-			exitSub = session.onExit(() => finish(false));
+			// Safety: if the kernel dies mid-cell, don't hang - and say so IN the cell, so a
+			// killed kernel (e.g. out of memory) is not just a silent red X.
+			exitSub = session.onExit(msg => {
+				if (done) { return; }
+				// A Restart/close disposes the session on purpose: just stop the cell.
+				if (!msg && session.isDisposed) { finish(false); return; }
+				const err = new Error(msg || 'Kernel stopped while this cell was running.');
+				err.name = 'Kernel stopped';
+				err.stack = err.message;
+				chain = chain.then(() => exec.appendOutput(new vscode.NotebookCellOutput([vscode.NotebookCellOutputItem.error(err)])))
+					.catch(() => { /* ignore */ }).then(() => finish(false));
+			});
 			session.execute(id, cell.document.getText());
 		});
 	}

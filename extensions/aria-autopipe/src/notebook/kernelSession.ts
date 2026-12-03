@@ -41,16 +41,26 @@ export class KernelSession {
 	/** Human label of the target the kernel booted on (for the UI). */
 	targetLabel = '';
 
-	constructor(private readonly workspaceRoot: string, private readonly notebookPath?: string) { }
+	/** Rejects when the session is disposed (Restart/close), so a cell still waiting
+	 *  in ensureStarted() stops at once even if the start had not reached the point
+	 *  where it listens for the exit (e.g. while the run environment is booting). */
+	private readonly disposedSignal: Promise<never>;
+	private rejectDisposed: ((e: Error) => void) | undefined;
+
+	constructor(private readonly workspaceRoot: string, private readonly notebookPath?: string) {
+		this.disposedSignal = new Promise<never>((_, reject) => { this.rejectDisposed = reject; });
+		this.disposedSignal.catch(() => { /* observed by ensureStarted callers */ });
+	}
 
 	get isReady(): boolean { return this.ready; }
 	get isDisposed(): boolean { return this.disposed; }
 
 	/** Boot the kernel once; concurrent callers share the same start. */
 	ensureStarted(): Promise<void> {
+		if (this.disposed) { return Promise.reject(new KernelRestartedError()); }
 		if (this.ready) { return Promise.resolve(); }
 		if (!this.starting) { this.starting = this.start().catch(e => { this.starting = undefined; throw e; }); }
-		return this.starting;
+		return Promise.race([this.starting, this.disposedSignal]);
 	}
 
 	private async start(): Promise<void> {
@@ -84,11 +94,40 @@ export class KernelSession {
 			timer = setTimeout(() => done(() => reject(new Error('The kernel did not become ready in time.' + tail()))), 1200000);
 		});
 
+		// After 'ready', keep the relay's own stderr separately (minus its per-command
+		// "[relay] recv" lines): when the kernel stops later, its last words go into the
+		// message instead of the setup log (package lists) that preceded the start.
+		let runErr = '';
+		let diedCode: number | null | undefined;
+		const diedSub = this.onEvent(e => { if (e.type === 'died') { diedCode = typeof e.exitcode === 'number' ? e.exitcode : null; } });
 		this.channel = await services().ssh.execPersistent(profile, cmd, {
 			onStdout: (chunk) => { nbLog.append('[stdout] ' + chunk); this.ingest(chunk); },
-			onStderr: (chunk) => { nbLog.append('[stderr] ' + chunk); setupErr += chunk; if (setupErr.length > 8000) { setupErr = setupErr.slice(-8000); } if (!this.disposed) { this._onSetupLog.fire(chunk); } },
-			onClose: () => { if (this.disposed) { return; } this.ready = false; this.channel = undefined; this._onExit.fire(setupErr.trim() || undefined); },
+			onStderr: (chunk) => {
+				nbLog.append('[stderr] ' + chunk);
+				if (this.ready) {
+					const kept = chunk.split('\n').filter(l => !l.startsWith('[relay] recv')).join('\n');
+					runErr = (runErr + kept).slice(-4000);
+					return;
+				}
+				setupErr += chunk; if (setupErr.length > 8000) { setupErr = setupErr.slice(-8000); }
+				if (!this.disposed) { this._onSetupLog.fire(chunk); }
+			},
+			onClose: (code) => {
+				diedSub.dispose();
+				if (this.disposed) { return; }
+				const wasReady = this.ready;
+				this.ready = false; this.channel = undefined;
+				nbLog.appendLine(`=== kernel channel closed (relay exit ${code}, kernel exit ${diedCode}) ===`);
+				this._onExit.fire(wasReady ? kernelStoppedMessage(diedCode, code, runErr) : (setupErr.trim() || undefined));
+			},
 		});
+		// Restarted while the channel was opening: this session is already dead, so
+		// close what was just opened instead of leaving a kernel running unseen.
+		if (this.disposed) {
+			try { this.channel?.close(); } catch { /* ignore */ }
+			this.channel = undefined;
+			throw new KernelRestartedError();
+		}
 		await ready;
 	}
 
@@ -140,6 +179,7 @@ export class KernelSession {
 		this.channel = undefined;
 		this.ready = false;
 		this.starting = undefined;
+		try { this.rejectDisposed?.(new KernelRestartedError()); } catch { /* ignore */ }
 		// Wake anything waiting on this session (an in-flight cell's onExit handler,
 		// or an ensureStarted() still booting) so it stops NOW instead of hanging -
 		// this is what makes Restart actually halt the running cell and its spinner.
@@ -151,6 +191,36 @@ export class KernelSession {
 			try { this._onSetupLog.dispose(); } catch { /* ignore */ }
 		}, 0);
 	}
+}
+
+/** Thrown to a cell that was still waiting for the kernel when it was restarted. */
+export class KernelRestartedError extends Error {
+	constructor() { super('Stopped: the kernel was restarted.'); this.name = 'KernelRestartedError'; }
+}
+
+/** Plain explanation of a kernel that stopped after it was running. `kernelCode` is
+ *  the kernel process's own exit status as the relay saw it (negative = killed by
+ *  that signal; undefined = the relay never reported, i.e. the whole channel went
+ *  away); `relayCode` is the relay's exit status over the channel. */
+export function kernelStoppedMessage(kernelCode: number | null | undefined, relayCode: number | null, stderrTail: string): string {
+	const killed = kernelCode === -9 || kernelCode === 137 || (kernelCode === undefined && relayCode === 137);
+	let why: string;
+	if (killed) {
+		why = 'The Python kernel was killed (signal 9). This usually means the run environment ran out of memory.';
+	} else if (typeof kernelCode === 'number' && kernelCode < 0) {
+		why = `The Python kernel was stopped by signal ${-kernelCode}.`;
+	} else if (typeof kernelCode === 'number') {
+		why = `The Python kernel exited with code ${kernelCode}.`;
+	} else if (kernelCode === null) {
+		why = 'The Python kernel stopped.';
+	} else {
+		why = relayCode === null
+			? 'The connection to the run environment closed (it may have restarted, or run out of memory).'
+			: `The run environment ended the kernel (exit code ${relayCode}).`;
+	}
+	const tail = stderrTail.trim().split('\n').slice(-6).join('\n');
+	return `Kernel stopped. ${why} Variables from earlier cells are gone - run the cells again from the top.`
+		+ (tail ? `\nLast output from the run environment:\n${tail}` : '');
 }
 
 /** Stable per-NOTEBOOK env key so each notebook gets its OWN conda env (its own
