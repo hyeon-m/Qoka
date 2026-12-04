@@ -15,6 +15,10 @@ import { workspaceFolderPath, copyRemoteDirToLocal, listLocalFiles, uniqueRunNam
 import { humanSize } from '../../common/workspaceSync';
 import { workspacePathsFor } from '../../common/types';
 import { openResultsInEditor, describeOpenedResults } from '../../common/openResults';
+import {
+	RunJob, jobBodyScript, jobLaunchScript, jobStatusScript, jobStopScript, jobCleanupScript, parseJobStatus,
+	saveJob, loadJob, listJobs, humanDuration, JobStatus, JOB_STATE_FILES,
+} from './runJobs';
 
 /**
  * qoka-run MCP: run a short, self-contained script on the Qoka local run environment
@@ -270,6 +274,99 @@ function looksLikeMissingTool(stderr: string): boolean {
 		|| s.includes('packagesnotfounderror');
 }
 
+/** Background run limits: default 24 h, at most 72 h. */
+const BG_DEFAULT_S = 24 * 3600;
+const BG_MAX_S = 72 * 3600;
+
+/** Which connection a job ran on, so check_run/stop_run refuse to look on a different one. The built-in
+ *  environment's SSH port can change between Qoka launches, so it is one key whatever the port. */
+function endpointKey(ep: { username: string; host: string; port: number }, isBuiltIn: boolean): string {
+	return isBuiltIn ? 'built-in' : `${ep.username}@${ep.host}:${ep.port}`;
+}
+
+/** Resolve the active run target for a job, or explain why it cannot be reached from here. */
+async function jobTarget(job: RunJob): Promise<{ ep: Awaited<ReturnType<typeof resolveRunTarget>>['profile'] } | { error: string }> {
+	const { profile: ep, isBuiltIn } = await resolveRunTarget();
+	if (endpointKey(ep, isBuiltIn) !== job.endpointKey) {
+		return { error: `Job ${job.id} runs on ${job.targetLabel}, but the active connection is now ${isBuiltIn ? builtInLabel() : `${ep.username}@${ep.host}:${ep.port}`}. Ask the user to switch the connection back in the Settings tab, then check again.` };
+	}
+	return { ep };
+}
+
+/**
+ * A job has ended (or been stopped): bring its results into the project exactly as run_code does - nothing
+ * to copy when mounted, an SFTP copy-back otherwise - remove the job's state files and the duplicate script,
+ * and record the outcome so later checks answer without the server.
+ */
+async function finalizeJob(job: RunJob, ep: Parameters<typeof copyRemoteDirToLocal>[0], status: JobStatus, state: 'done' | 'lost' | 'stopped'): Promise<RunJob> {
+	const { ssh } = services();
+	let savedTo: string | undefined;
+	let skipped: string[] = [];
+	let copyNote: string | undefined;
+	if (job.mounted && job.localDir) {
+		savedTo = job.localDir;
+	} else if (job.wsRoot) {
+		const dest = path.join(job.wsRoot, job.resultsRel);
+		try {
+			const summary = await copyRemoteDirToLocal(ep, job.runDir, dest, { maxFileBytes: MAX_COPY_BYTES });
+			savedTo = dest;
+			skipped = summary.skipped.filter(f => !JOB_STATE_FILES.includes(path.basename(f)));
+			if (summary.failed > 0) {
+				copyNote = `${summary.failed} file(s) could not be copied back: ${summary.errors.slice(0, 3).join('; ')}. They are still on the server at ${job.runDir}.`;
+			}
+		} catch (e) {
+			copyNote = `Automatic copy of the results into the project FAILED (${(e as Error).message}). The files are still on the server at ${job.runDir}. Tell the user, and offer to retry with download_results.`;
+		}
+	}
+	try { await ssh.run(ep, jobCleanupScript(job.runDir), { timeoutMs: 20_000 }); } catch { /* best-effort */ }
+	if (savedTo) {
+		for (const f of [...JOB_STATE_FILES, job.file]) {
+			try { fs.rmSync(path.join(savedTo, f), { force: true }); } catch { /* best-effort */ }
+		}
+	}
+	job.final = { state, exitCode: status.exitCode, finishedAt: new Date().toISOString(), savedTo, skipped, copyNote };
+	saveJob(job);
+	return job;
+}
+
+/** The answer check_run / stop_run give for a job. */
+async function describeJobResult(job: RunJob, status: JobStatus | undefined, openFiles: boolean): Promise<string> {
+	const lines: string[] = [];
+	const f = job.final;
+	if (!f) {
+		lines.push(`Job ${job.id} is STILL RUNNING on ${job.targetLabel}${status?.elapsedS !== undefined ? ` (running for ${humanDuration(status.elapsedS)}, limit ${humanDuration(job.limitS)})` : ''}.`);
+		lines.push('', 'Latest output (stdout.log):', status?.stdoutTail ? cap(status.stdoutTail, STDOUT_CAP) : '(nothing yet)');
+		if (status?.stderrTail) { lines.push('', 'Latest stderr.log:', cap(status.stderrTail, STDERR_CAP)); }
+		lines.push('', 'Tell the user what it is doing now (from the lines above). Check again with check_run (wait_s up to 600); do not start the work a second time.');
+		return lines.join('\n');
+	}
+	const how = f.state === 'stopped' ? 'was STOPPED' : f.state === 'lost'
+		? 'ENDED WITHOUT AN EXIT CODE (the run environment restarted or Qoka was closed while it ran)'
+		: `FINISHED (exit ${f.exitCode})`;
+	lines.push(`Job ${job.id} on ${job.targetLabel} ${how}.`);
+	if (status) {
+		lines.push('', 'stdout.log (last lines):', status.stdoutTail ? cap(status.stdoutTail, STDOUT_CAP) : '(empty)');
+		if (status.stderrTail) { lines.push('', 'stderr.log (last lines):', cap(status.stderrTail, STDERR_CAP)); }
+	}
+	if (f.savedTo) {
+		const files = listLocalFiles(f.savedTo);
+		lines.push('', `Results are saved on the user's own computer at: ${homeRelative(f.savedTo)} (${job.resultsRel}/ in the project; the script is in ${job.codeRel}/).`);
+		if (openFiles) {
+			lines.push(...describeOpenedResults(await openResultsInEditor(f.savedTo, files)));
+		}
+		if (f.skipped?.length) {
+			lines.push(`These are too large to copy back automatically (over ${humanSize(MAX_COPY_BYTES)}) and are still on the server in ${job.runDir}: ${f.skipped.join(', ')}. Tell the user and ASK whether to download them (download_results with confirm_large: true once they agree).`);
+		}
+	} else if (!job.wsRoot) {
+		lines.push('', `No project folder was open, so the results stay on the run target at ${job.runDir}.`);
+	}
+	if (f.copyNote) { lines.push('', f.copyNote); }
+	if (f.state === 'lost') {
+		lines.push('', 'Tell the user the run was interrupted, show what it got to (above), and offer to start it again.');
+	}
+	return lines.join('\n');
+}
+
 export const RUN_TOOLS: ToolDefinition[] = [
 	{
 		name: 'run_code',
@@ -278,6 +375,7 @@ export const RUN_TOOLS: ToolDefinition[] = [
 			+ 'Python runs via uv, so you can request any packages (scanpy, numpy, pandas, …) in `dependencies` and they are installed automatically before the code runs - no setup needed. '
 			+ 'For NON-Python tools (conda/bioconda CLIs like samtools/bwa/R), use a bash script with micromamba (install it in-script if missing). ALWAYS uv for Python, micromamba for everything else - never pip. When an installed Qoka skill matches the task (scanpy, scvi-tools, biopython, gget, anndata, …), use that skill for the analysis. '
 			+ 'INSTALL-IF-MISSING - THIS IS MANDATORY, applies to EVERY availability/version check: if ANYTHING is not installed, you MUST install it yourself in the SAME run and continue - you are NEVER allowed to stop and hand the user a "not installed" / "command not found" answer. The run environment has network and is disposable, so install whatever is missing (Python packages via `dependencies`/uv; anything else via micromamba in-script), THEN re-run the check and give the user the ACTUAL version/result. Set timeout_s: 900 because the install runs first. The ONLY time you may say something is unavailable is when the INSTALL ITSELF fails, and then you must say exactly what failed and what you tried. Relaying a bare "not installed" as the final answer is WRONG. '
+			+ 'LONG RUNS: a normal call is limited to 900 s (15 min) and stops everything it started when it returns. Anything that may take longer (a big install or build, a setup/bootstrap script, a long analysis) MUST use background: true and then check_run - never split it into repeated 15-minute calls hoping it resumes. '
 			+ 'This call runs silently until it fully finishes (installs are not streamed), so BEFORE a call that will install uv/micromamba/packages, tell the user setup is in progress and the first time can take a minute or two. '
 			+ 'And pass timeout_s: 900 on that call - the first Python run pulls the interpreter and all dependencies, which overruns the 300s default for anything like scanpy/anndata and aborts the install halfway, looking to the user like the code failed. '
 			+ 'Do NOT use for multi-step, reproducible, or input/output-tracked work - build an autopipe pipeline (qoka-autopipe MCP) for that instead. '
@@ -292,7 +390,8 @@ export const RUN_TOOLS: ToolDefinition[] = [
 				code: { type: 'string', description: 'The full script source to run. It executes with its working directory set to the run folder, so relative output paths land in results/<run-name>/.' },
 					retain: { type: 'string', enum: ['discard', 'scratch', 'keep'], description: 'What to do with the run AFTERWARDS. Choose deliberately. "discard" (DEFAULT): a throwaway run - a version/install check, or code written just to reproduce or debug an error. The ENTIRE run (script, logs, outputs) is DELETED right after it finishes, no trace. Use for anything the user did not ask to keep. "keep": the user asked for something substantial ("write code that does X and show me the result"), an analysis whose OUTPUTS matter, or a notebook. Script saved in analysis/<run-name>/, outputs in results/<run-name>/. "scratch": ambiguous - the user asked but it probably will not be reused. Script saved in .qoka/analysis/<run-name>/, outputs in results/<run-name>/. If you write a Jupyter notebook (.ipynb), use "keep". When unsure between discard and keep, prefer keep so results are not lost. IMPORTANT: a script whose only job is to DRIVE, set up, invoke or wrap something else - e.g. a bash helper to kick off or check an autopipe pipeline - is NOT a deliverable: never "keep" it (that clutters analysis/, which should hold only real code and downloaded pipeline code). Use "discard", or "scratch" if it may be reused. Better still, run pipelines with execute_pipeline, not run_code.' },
 				dependencies: { type: 'array', description: 'Python packages to install for this run (e.g. ["scanpy", "leidenalg"]). Installed automatically via uv before the code runs. Python only; ignored for bash/node. Alternatively put a PEP 723 `# /// script` block in the code itself.', items: { type: 'string' } },
-				timeout_s: { type: 'integer', description: 'Max seconds to allow the script to run (default 300, max 900). SET THIS TO 900 whenever the run may install anything: the FIRST Python run downloads the interpreter plus every requested package, and a scientific stack (scanpy, anndata, scvi-tools, a conda/bioconda env) routinely needs more than the 300s default. Exceeding it kills the run mid-install and looks to the user like the code failed. Later runs reuse the cache and are fast, so this costs nothing when it is not needed.' },
+				background: { type: 'boolean', description: 'Run it in the BACKGROUND (default false). Use this for anything that may take longer than 15 minutes - a large install or build (e.g. a tool\'s own setup/bootstrap script), a long analysis, a multi-stage run: a normal call is cut off at 900 s and everything it started is stopped when the call ends. With background=true the call returns at once with a job id, the run keeps going (default limit 24 h, set timeout_s up to 259200 = 72 h), and you follow it with check_run (wait_s up to 600 per call) and stop it with stop_run. Outputs land in results/<run-name>/ as usual (retain "discard" is treated as "scratch").' },
+				timeout_s: { type: 'integer', description: 'Max seconds to allow the script to run (default 300, max 900; with background=true default 86400, max 259200). SET THIS TO 900 whenever the run may install anything: the FIRST Python run downloads the interpreter plus every requested package, and a scientific stack (scanpy, anndata, scvi-tools, a conda/bioconda env) routinely needs more than the 300s default. Exceeding it kills the run mid-install and looks to the user like the code failed. Later runs reuse the cache and are fast, so this costs nothing when it is not needed.' },
 			},
 			required: ['language', 'code'],
 		},
@@ -309,7 +408,10 @@ export const RUN_TOOLS: ToolDefinition[] = [
 					return errorResult('run_code: `code` is required.');
 				}
 				const deps = Array.isArray(args.dependencies) ? args.dependencies.map(d => String(d)).filter(Boolean) : [];
-				const timeoutMs = Math.max(1000, Math.min(900_000, Math.round(Number(args.timeout_s ?? 300) * 1000)));
+				// A loop iteration always runs in the foreground (the loop engine times and stops it itself).
+				const background = args.background === true && typeof args.__loopScope !== 'string';
+				const maxS = background ? BG_MAX_S : 900;
+				const timeoutMs = Math.max(1000, Math.min(maxS * 1000, Math.round(Number(args.timeout_s ?? (background ? BG_DEFAULT_S : 300)) * 1000)));
 
 				// Run on the ACTIVE connection (local run environment or an SSH server),
 				// chosen in the Settings tab - shared with autopipe.
@@ -402,8 +504,10 @@ export const RUN_TOOLS: ToolDefinition[] = [
 				//   keep    -> analysis/<id>/        (real code / a notebook)
 				//   scratch -> .qoka/analysis/<id>/  (asked for, but low value)
 				//   discard -> nowhere; the whole run is deleted when it finishes.
+				// A background run is never thrown away: its results arrive long after this call, so "discard"
+				// becomes "scratch" (script in .qoka/analysis/, outputs in results/).
 				const retain: 'discard' | 'scratch' | 'keep' =
-					args.retain === 'keep' ? 'keep' : args.retain === 'scratch' ? 'scratch' : 'discard';
+					args.retain === 'keep' ? 'keep' : (args.retain === 'scratch' || background) ? 'scratch' : 'discard';
 				let codeDir: string | undefined;
 				// A loop run ALWAYS persists its script to the hidden capture path (codeRel =
 				// .qoka/<loopScope>/code/<id>), regardless of retain, so the loop engine can commit the REAL
@@ -506,6 +610,48 @@ export const RUN_TOOLS: ToolDefinition[] = [
 				} else {
 					execBlock = 'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"\n'
 						+ `${pyBuf}${ensure}qoka_run ${runCmd} > stdout.log 2> stderr.log`;
+				}
+				if (background) {
+					// Start detached and return at once: the run keeps going after this call, without the
+					// 15-minute cap of a normal call. check_run reports on it; stop_run stops it.
+					const launch = jobLaunchScript(runDirExpr, file, encoded, jobBodyScript(guard, runDirExpr, execBlock), META_MARK);
+					let lr: Awaited<ReturnType<typeof ssh.run>> | undefined;
+					let launchEp = ep;
+					try {
+						lr = await ssh.run(ep, launch, { timeoutMs: 60_000 });
+					} catch (e) {
+						if (!isBuiltIn) { throw e; }
+					}
+					if (!lr || (isBuiltIn && looksLikeDegradedWsl(lr.stderr))) {
+						// Same one-time recovery as a normal run (see below), then start it again.
+						await services().vm.recover();
+						launchEp = (await resolveRunTarget()).profile;
+						lr = await ssh.run(launchEp, launch, { timeoutMs: 60_000 });
+					}
+					if (lr.exitCode === 97) {
+						return errorResult(`run_code could not create its run directory on ${target}: ${lr.stderr.trim() || 'mkdir failed'}. Check the account has a writable home directory there.`);
+					}
+					const runDirAbs = splitMeta(lr.stdout).runDir;
+					if (lr.exitCode !== 0 || !runDirAbs) {
+						return errorResult(`run_code could not start the background run on ${target} (exit ${lr.exitCode}): ${lr.stderr.trim() || 'no run directory reported'}`);
+					}
+					const job: RunJob = {
+						id, runDir: runDirAbs, resultsRel, codeRel: retain === 'keep' ? codeRel : `.qoka/analysis/${id}`,
+						retain: retain === 'keep' ? 'keep' : 'scratch', language, file, mounted: !!(mounted && localDir), localDir,
+						wsRoot: wsRoot || undefined, targetLabel: target, endpointKey: endpointKey(launchEp, isBuiltIn),
+						startedAt: new Date().toISOString(), limitS: Math.ceil(timeoutMs / 1000),
+					};
+					saveJob(job);
+					const out = [
+						`Started ${language} in the BACKGROUND on ${target}. Job id: ${id}`,
+						`It keeps running after this call (time limit ${humanDuration(job.limitS)}). Its output streams into stdout.log / stderr.log in ${job.mounted && localDir ? homeRelative(localDir) : runDirAbs}.`,
+						'Tell the user it is running and roughly how long it may take. Then call check_run with this job id to follow it: pass wait_s (up to 600) to wait for it to finish while showing progress, and relay the progress lines to the user between checks.',
+						'Do not start the same work again while it runs. To stop it, call stop_run.',
+					];
+					if (isBuiltIn) {
+						out.push('It runs in the local run environment, which lives only while Qoka is open: tell the user to keep Qoka open (the PC may not sleep) until it finishes.');
+					}
+					return textResult(out.join('\n'));
 				}
 				// ONE login for the whole run: mkdir + write the script + execute + report
 				// the resolved dir and the files produced. Kept to a single connection
@@ -679,6 +825,80 @@ export const RUN_TOOLS: ToolDefinition[] = [
 			}
 		},
 	},
+	{
+		name: 'check_run',
+		description: 'Report on a BACKGROUND run started with run_code background=true: still running (with the latest output lines and how long it has run), finished (exit code, results saved into the project and opened like a normal run), stopped, or interrupted. '
+			+ 'Pass wait_s (up to 600) to wait for it to finish within this call - use that to follow a long run, and between calls tell the user the progress shown in the latest output. '
+			+ 'Without job_id it lists the background runs of this project.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				job_id: { type: 'string', description: 'The job id run_code returned (the run name).' },
+				wait_s: { type: 'integer', description: 'Seconds to wait for the run to finish before answering (0-600, default 0 = answer now).' },
+			},
+		},
+		handler: async (args) => {
+			try {
+				const wsRoot = workspaceFolderPath() || undefined;
+				const id = typeof args.job_id === 'string' ? args.job_id.trim() : '';
+				if (!id) {
+					const all = listJobs(wsRoot);
+					if (!all.length) { return textResult('No background runs in this project.'); }
+					return textResult(['Background runs (newest first):', ...all.map(j =>
+						`- ${j.id}: ${j.final ? `${j.final.state}${j.final.exitCode !== null ? ` (exit ${j.final.exitCode})` : ''}` : 'started'} at ${j.startedAt} on ${j.targetLabel}`)].join('\n'));
+				}
+				const job = loadJob(id, wsRoot);
+				if (!job) { return errorResult(`check_run: no background run with id "${id}". Call check_run without job_id to list them.`); }
+				if (job.final) { return textResult(await describeJobResult(job, undefined, false)); }
+				const t = await jobTarget(job);
+				if ('error' in t) { return errorResult(t.error); }
+				const { ssh } = services();
+				const waitMs = Math.max(0, Math.min(600, Number(args.wait_s ?? 0))) * 1000;
+				const until = Date.now() + waitMs;
+				let status: JobStatus;
+				for (;;) {
+					status = parseJobStatus((await ssh.run(t.ep, jobStatusScript(job.runDir), { timeoutMs: 30_000 })).stdout);
+					if (status.state !== 'running' || Date.now() + 15_000 > until) { break; }
+					await new Promise(r => setTimeout(r, 15_000));
+				}
+				if (status.state === 'missing') {
+					return errorResult(`check_run: the run folder ${job.runDir} no longer exists on ${job.targetLabel}; the run's files were removed.`);
+				}
+				if (status.state === 'running') { return textResult(await describeJobResult(job, status, false)); }
+				await finalizeJob(job, t.ep, status, status.state === 'done' ? (status.exitCode === 143 ? 'stopped' : 'done') : 'lost');
+				return textResult(await describeJobResult(job, status, true));
+			} catch (err) {
+				return errorResult(`check_run failed: ${(err as Error).message}`);
+			}
+		},
+	},
+	{
+		name: 'stop_run',
+		description: 'Stop a BACKGROUND run started with run_code background=true (its whole process tree), then save what it produced into the project like a finished run. Only when the user asks to stop it, or it is clearly stuck.',
+		inputSchema: {
+			type: 'object',
+			properties: { job_id: { type: 'string', description: 'The job id run_code returned.' } },
+			required: ['job_id'],
+		},
+		handler: async (args) => {
+			try {
+				const wsRoot = workspaceFolderPath() || undefined;
+				const id = typeof args.job_id === 'string' ? args.job_id.trim() : '';
+				const job = loadJob(id, wsRoot);
+				if (!job) { return errorResult(`stop_run: no background run with id "${id}".`); }
+				if (job.final) { return textResult(await describeJobResult(job, undefined, false)); }
+				const t = await jobTarget(job);
+				if ('error' in t) { return errorResult(t.error); }
+				const { ssh } = services();
+				await ssh.run(t.ep, jobStopScript(job.runDir, runGuard(1)), { timeoutMs: 60_000 });
+				const status = parseJobStatus((await ssh.run(t.ep, jobStatusScript(job.runDir), { timeoutMs: 30_000 })).stdout);
+				await finalizeJob(job, t.ep, status, status.exitCode === 143 ? 'stopped' : 'done');
+				return textResult(await describeJobResult(job, status, true));
+			} catch (err) {
+				return errorResult(`stop_run failed: ${(err as Error).message}`);
+			}
+		},
+	},
 ];
 
 /** Server-level guidance for the qoka-run MCP, surfaced to the model at `initialize`. */
@@ -727,6 +947,8 @@ export const RUN_MCP_INSTRUCTIONS = [
 	'- Installing micromamba and/or conda tools (bash run): e.g. "micromamba와 요청하신 도구를 설치하는 중입니다… 큰 환경은 몇 분 걸릴 수 있어요."',
 	'Say it is a ONE-TIME setup and later runs are cached and fast, and pass timeout_s: 900 on ANY run that may install - not just large conda/bioconda environments. The FIRST Python run on a fresh machine downloads the interpreter plus every dependency, and a stack like scanpy or anndata regularly exceeds the 300s default; when it does, the run is killed part-way through the install and the user is told the code failed. Raising the timeout costs nothing on a cached run.',
 	'If nothing new needs installing (already cached), no setup message is needed - just run it.',
+	'',
+	'LONG RUNS (over ~15 minutes): call run_code with background: true. It returns a job id at once and the run keeps going (up to 24 h by default). Follow it with check_run (job_id, wait_s up to 600) and tell the user the progress lines it shows; stop it with stop_run. A normal run_code call is cut off at 900 s and stops everything it started, so never use repeated normal calls for a long install, build or analysis.',
 	'',
 	'Results: run_code saves each run\'s outputs under the project\'s results/<run-name>/ folder (and its script under analysis/<run-name>/) on the user\'s LOCAL disk, automatically - including runs on a remote SSH server, whose outputs are copied back before the tool returns. stdout is returned in chat.',
 	'Files the editor can display (plots, tables, reports) are then OPENED FOR THE USER as editor tabs, and the tool result names them. So when a run produces a figure or a table, say it is now open in the editor and describe what it shows - do NOT tell the user to go find and open it, and do NOT dump the file contents into chat. Only files that were too large or in a format the editor cannot display are left for the Analysis tab.',

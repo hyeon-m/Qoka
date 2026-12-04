@@ -52,7 +52,7 @@ export const ENVIRONMENT_TOOLS: ToolDefinition[] = [
 // qoka-run = code execution (quick run_code + notebooks) and getting results back
 // into the project. Self-contained so running code never calls the pipeline server.
 export const RUN_SERVER_TOOLS: ToolDefinition[] = [
-	...RUN_TOOLS,      // run_code
+	...RUN_TOOLS,      // run_code (+ background runs: check_run, stop_run)
 	...NOTEBOOK_TOOLS, // create_notebook / read_notebook / edit_notebook
 	FILE_TOOLS[8],     // upload_local_input (local machine -> run target); paired here with download_results
 	RESULT_TOOLS[0],   // download_results (any size: shared-path check, size gate, background job)
