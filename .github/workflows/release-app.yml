@@ -58,7 +58,9 @@ jobs:
       matrix:
         include:
           # Qoka 0.3.0 release: macOS (Apple Silicon) + Windows.
-          - { os: macos-26, plat: darwin, arch: arm64, nodearch: arm64 }
+          # macOS builds on the lab's self-hosted Mac (label qoka-mac): GitHub's hosted
+          # macOS runners were often not assigned at all.
+          - { os: [self-hosted, macOS, ARM64, qoka-mac], plat: darwin, arch: arm64, nodearch: arm64 }
           - { os: windows-latest, plat: win32, arch: x64, nodearch: x64 }
           # Intel macOS + Linux stay disabled for now (Intel .dmg is cross-built
           # on the ARM runner because GitHub's macos-13 Intel runner hangs, and
@@ -76,6 +78,37 @@ jobs:
       npm_config_arch: ${{ matrix.arch }}
       npm_config_target_arch: ${{ matrix.arch }}
     steps:
+      # A self-hosted runner keeps its work folder between jobs; Clone needs it empty.
+      - name: Clean work folder (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          rm -rf "$GITHUB_WORKSPACE"/../VSCode-darwin-*
+
+      # Hosted macOS runners ship jq, gh and a recent Python; the lab Mac may not.
+      # Fetch missing ones into the runner's tool folder (kept between jobs, no sudo).
+      - name: Provide jq, gh, Python (self-hosted macOS)
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -e
+          T="$RUNNER_TOOL_CACHE/qoka-ci"; mkdir -p "$T/bin"
+          if ! command -v jq >/dev/null 2>&1 && [ ! -x "$T/bin/jq" ]; then
+            curl -fsSL -o "$T/bin/jq" https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-macos-arm64
+            chmod +x "$T/bin/jq"
+          fi
+          if ! command -v gh >/dev/null 2>&1 && [ ! -x "$T/bin/gh" ]; then
+            curl -fsSL -o "$T/gh.zip" https://github.com/cli/cli/releases/download/v2.63.2/gh_2.63.2_macOS_arm64.zip
+            (cd "$T" && unzip -qo gh.zip && cp gh_2.63.2_macOS_arm64/bin/gh bin/gh && rm -rf gh.zip gh_2.63.2_macOS_arm64)
+          fi
+          # create-dmg (dmgbuild) needs Python >= 3.10; the Command Line Tools ship 3.9.
+          if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null && [ ! -x "$T/python/bin/python3" ]; then
+            curl -fsSL https://github.com/astral-sh/python-build-standalone/releases/download/20241206/cpython-3.12.8+20241206-aarch64-apple-darwin-install_only.tar.gz | tar -xz -C "$T"
+          fi
+          [ -x "$T/python/bin/python3" ] && echo "$T/python/bin" >> "$GITHUB_PATH"
+          echo "$T/bin" >> "$GITHUB_PATH"
+
       - name: Clone
         shell: bash
         run: git clone --branch "${GITHUB_REF_NAME}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
@@ -403,3 +436,18 @@ jobs:
           # Publish the release (a re-tag can leave it as an unlisted draft, whose
           # assets 404 for anonymous download / the qoka.org buttons).
           gh release edit "${GITHUB_REF_NAME}" --draft=false --latest 2>/dev/null || true
+
+      # Self-hosted Mac: remove the signing keychain (restoring the keychain search
+      # list) and the work folder, which holds the injected API key, even on failure.
+      - name: Clean up (self-hosted)
+        if: always() && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = macOS ]; then
+            KEYCHAIN="$RUNNER_TEMP/buildagent.keychain"
+            security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+            security list-keychains -d user -s $(security list-keychains -d user | sed 's/"//g' | grep -v buildagent.keychain) 2>/dev/null || true
+          fi
+          rm -f "$RUNNER_TEMP/cert.p12"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+          rm -rf "$GITHUB_WORKSPACE"/../VSCode-darwin-* 2>/dev/null || true
