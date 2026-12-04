@@ -9,7 +9,7 @@ import { SkillInfo } from './common/types';
 import { runAddSkillWizard } from './wizards/addSkillWizard';
 import { runFirstRunWizardIfNeeded, skillInstallState } from './wizards/firstRunWizard';
 import { initLogger, log, showLogger } from './common/logger';
-import { setSkillAutoApprove, ensureQokaRunAllowRules } from './common/permissions';
+import { setSkillAutoApprove } from './common/permissions';
 import { ensureEnvFile } from './common/envManager';
 import { ensureAriaHook } from './common/ariaHooks';
 import { ensureCodexAgentsMd } from './common/codexAgents';
@@ -102,10 +102,6 @@ export function activate(context: vscode.ExtensionContext): void {
 	// credential env vars - so skill SKILL.md instructions to "create a
 	// .env file" get overridden in favour of Qoka's Settings tab.
 	timed('ensureAriaHook', () => ensureAriaHook());
-
-	// Always allow Qoka's own run tools (run_code / check_run / stop_run) so Claude Code's auto-mode
-	// classifier cannot refuse an install that a run needs inside the Qoka run environment.
-	timed('ensureQokaRunAllowRules', () => ensureQokaRunAllowRules());
 
 	// Codex reads ~/.codex/AGENTS.md as BASE instructions every session, so that -
 	// not the MCP instructions field (Codex ignores it) and not a skill body (only

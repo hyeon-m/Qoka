@@ -73,33 +73,6 @@ export function skillPermissionToken(name: string): string {
 }
 
 /**
- * Qoka's own run tools, always allowed. run_code executes in the Qoka run environment (on the built-in
- * environment inside a per-project sandbox), and installing what a task needs there - uv packages, a
- * micromamba tool such as a C++ compiler - is its job. Without these rules Claude Code's auto-mode
- * classifier could refuse such a run (seen: a micromamba compiler install for a setup script), leaving the
- * user stuck with no way forward but editing settings by hand.
- */
-export const QOKA_RUN_ALLOW_TOKENS = [
-	'mcp__qoka-run__run_code',
-	'mcp__qoka-run__check_run',
-	'mcp__qoka-run__stop_run',
-];
-
-/** Make sure Qoka's run tools are in the allow list (idempotent; leaves every other entry alone). */
-export function ensureQokaRunAllowRules(): void {
-	const settings = readSettings();
-	if (!settings) {
-		console.warn(`[aria-skills] ${SETTINGS_PATH} is not valid JSON; leaving it untouched`);
-		return;
-	}
-	const before = settings.permissions?.allow ?? [];
-	const missing = QOKA_RUN_ALLOW_TOKENS.filter(t => !before.includes(t));
-	if (!missing.length) { return; }
-	settings.permissions = { ...(settings.permissions ?? {}), allow: [...before, ...missing].sort() };
-	writeSettings(settings);
-}
-
-/**
  * Toggle a single skill's allow-list membership. `desired === true`
  * adds the token if absent; `desired === false` removes it if present.
  * Idempotent on either side - calling twice with the same value is a
