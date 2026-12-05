@@ -194,11 +194,11 @@ export async function listDistrosFromRegistry(): Promise<string[] | undefined> {
  *  `{GUID}` key name). WSL creates a NEW ID every time a distro is registered, so the ID
  *  tells a reinstalled "Ubuntu" apart from the one that was there before. Same rules
  *  and `undefined` semantics as listDistrosFromRegistry. */
-export async function registryDistros(timeoutMs = 5_000): Promise<{ name: string; id: string }[] | undefined> {
+export async function registryDistros(timeoutMs = 5_000): Promise<{ name: string; id: string; defaultUid?: number }[] | undefined> {
 	if (process.platform !== 'win32') { return undefined; }
 	try {
 		const { stdout } = await rawExecFileAsync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss', '/s'], { windowsHide: true, timeout: timeoutMs });
-		const found: { name: string; id: string }[] = [];
+		const found: { name: string; id: string; defaultUid?: number }[] = [];
 		// One block per key: a "HKEY_..." header line, then "    Name    REG_TYPE    data".
 		for (const block of stripNuls(stdout).split(/\n\s*\n/)) {
 			const vals = new Map<string, string>();
@@ -215,7 +215,11 @@ export async function registryDistros(timeoutMs = 5_000): Promise<{ name: string
 			const disk = join(base, vals.get('VhdFileName') || 'ext4.vhdx');
 			const present = existsSync(disk) || existsSync(join(base, 'rootfs'));
 			console.log(`[qoka-timing] registry distro ${name} ${id}: State=${vals.get('State')} disk ${present ? 'present' : `MISSING (${disk})`}`);
-			if (present) { found.push({ name, id }); }
+			// DefaultUid (REG_DWORD, printed as 0x3e8): the login user an OLD-format distro's
+			// launcher records at account creation. The new-format Ubuntu writes /etc/wsl.conf instead.
+			const uid = vals.get('DefaultUid');
+			const defaultUid = uid && /^0x[0-9a-f]+$/i.test(uid) ? parseInt(uid, 16) : undefined;
+			if (present) { found.push({ name, id, defaultUid }); }
 		}
 		return found.filter(d => !/^docker-desktop/i.test(d.name));
 	} catch {
@@ -242,45 +246,150 @@ export function pickDistro(distros: string[]): string | undefined {
 	return distros.find(d => /^ubuntu/i.test(d));
 }
 
+/** The PowerShell that runs INSIDE the visible Ubuntu-install window (both the elevated
+ *  first-run window and the post-reboot one). `wsl --install` shows its progress in that
+ *  window, but its progress bar can sit at 0% long after Ubuntu is actually installed, and
+ *  the process may not exit - users then waited an hour on a finished install. So the
+ *  window watches WSL's own registration while wsl.exe runs:
+ *   - Ubuntu registered as fully installed (State = 1) AND its disk file present, still so
+ *     15 s later -> stop the stuck wsl.exe and close the window (exit 0).
+ *   - wsl.exe ends by itself with Ubuntu installed -> close the window.
+ *   - wsl.exe ends WITHOUT Ubuntu (an error, or "restart required" on a machine whose WSL
+ *     engine was just enabled) -> keep the window open until Enter, so it can be read.
+ *  One line, statements joined by "; ", and NO double quotes: Start-Process passes it on a
+ *  command line, where double quotes would be stripped. */
+const UBUNTU_INSTALL_WINDOW_PS = [
+	String.raw`$Host.UI.RawUI.WindowTitle = 'Qoka - installing Ubuntu'`,
+	String.raw`function Test-QokaUbuntu { $ok = $false; foreach ($k in @(Get-ChildItem -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue)) { $v = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue; if ($v -and ([string]$v.DistributionName) -match '^ubuntu' -and $v.State -eq 1 -and $v.BasePath) { $b = ([string]$v.BasePath) -replace '^\\\\\?\\', ''; $f = 'ext4.vhdx'; if ($v.VhdFileName) { $f = [string]$v.VhdFileName }; if ((Test-Path -LiteralPath (Join-Path $b $f)) -or (Test-Path -LiteralPath (Join-Path $b 'rootfs'))) { $ok = $true } } }; return $ok }`,
+	String.raw`$p = Start-Process -FilePath wsl.exe -ArgumentList '--install','--web-download','-d','Ubuntu','--no-launch' -NoNewWindow -PassThru`,
+	String.raw`$null = $p.Handle`,
+	String.raw`$seen = $null`,
+	String.raw`while (-not $p.HasExited) { Start-Sleep -Seconds 5; if (Test-QokaUbuntu) { if (-not $seen) { $seen = Get-Date } elseif (((Get-Date) - $seen).TotalSeconds -ge 15) { Write-Host ''; Write-Host 'Ubuntu is installed. This window will close and Qoka will continue the setup.'; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 3; exit 0 } } else { $seen = $null } }`,
+	String.raw`if (Test-QokaUbuntu) { exit 0 }`,
+	String.raw`Write-Host ''`,
+	String.raw`$null = Read-Host 'Press Enter to close this window'`,
+].join('; ');
+
+/** A PowerShell single-quoted string literal. */
+function psQuote(s: string): string {
+	return `'${s.replace(/'/g, "''")}'`;
+}
+
+/** `-ArgumentList` for a powershell.exe that runs UBUNTU_INSTALL_WINDOW_PS. */
+function installWindowArgs(): string {
+	return `'-NoProfile','-ExecutionPolicy','Bypass','-Command',${psQuote(UBUNTU_INSTALL_WINDOW_PS)}`;
+}
+
+/** Ubuntu is registered as fully installed with its disk present (registry only, cheap). */
+async function ubuntuRegistered(): Promise<boolean> {
+	return !!pickDistro((await registryDistros())?.map(d => d.name) ?? []);
+}
+
+/** True while a Windows process with this PID exists. */
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (e) {
+		return (e as { code?: string }).code === 'EPERM';
+	}
+}
+
+/** Close a window Qoka opened (the process and its children). Best-effort. */
+export async function closeWindowProcess(pid: number): Promise<void> {
+	try {
+		await execFileAsync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 15_000 });
+	} catch {
+		/* already gone */
+	}
+}
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
 /** Install the Ubuntu distro (download + register only, no first-run OOBE).
  *
  *  Used when the WSL ENGINE is present but no Ubuntu is registered - the state a
  *  fresh machine lands in AFTER the installer enabled the engine and the user
  *  rebooted (a WSL2 distro can't be registered until the VM platform feature is
  *  active, i.e. post-reboot). Installing a distro on an already-present engine is
- *  a per-user action that needs NO elevation, so Qoka can do it itself. --no-launch
- *  registers it without the interactive account OOBE (the caller opens Ubuntu for
- *  that). Slow: downloads a few hundred MB, hence the provisioning-length timeout. */
-export async function installUbuntuDistro(): Promise<void> {
-	// --web-download: fetch from GitHub, not the Microsoft Store. The Store path is
-	// unreliable on some machines (the same reason the installer uses --web-download
-	// for the engine), so the distro download goes the same route for consistency.
-	await execFileAsync(
-		wslExePath(), ['--install', '--web-download', '-d', 'Ubuntu', '--no-launch'],
-		{ windowsHide: true, env: WSL_ENV, timeout: PROVISION_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
-	);
+ *  a per-user action that needs NO elevation, so Qoka can do it itself.
+ *
+ *  Runs in a VISIBLE window (UBUNTU_INSTALL_WINDOW_PS) so the user sees the download.
+ *  Qoka opened that window itself (not elevated), so it also watches the registration
+ *  and closes the window itself if it is still open well after Ubuntu is installed.
+ *  `onProgress` gets an elapsed-time line every few seconds. */
+export async function installUbuntuDistro(onProgress?: (message: string) => void): Promise<void> {
+	const ps = `(Start-Process -FilePath powershell.exe -ArgumentList ${installWindowArgs()} -PassThru).Id`;
+	const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 30_000 });
+	const pid = parseInt(String(stdout).trim(), 10);
+	if (!pid) { throw new Error('the Ubuntu install window could not be opened'); }
+	const t0 = Date.now();
+	let since = 0;
+	for (;;) {
+		await sleep(5000);
+		const ok = await ubuntuRegistered();
+		if (!pidAlive(pid)) {
+			if (ok || await ubuntuRegistered()) { console.log(`[qoka-timing] Ubuntu install: window closed, Ubuntu registered after ${Date.now() - t0}ms`); return; }
+			throw new Error('the Ubuntu install window closed before Ubuntu was installed');
+		}
+		if (ok) {
+			if (!since) { since = Date.now(); }
+			else if (Date.now() - since >= 45_000) {
+				// The window closes itself 15 s after registration; still open means it is stuck.
+				console.log(`[qoka-timing] Ubuntu install: registered but window still open; closing it after ${Date.now() - t0}ms`);
+				await closeWindowProcess(pid);
+				return;
+			}
+		} else {
+			since = 0;
+		}
+		if (Date.now() - t0 > 30 * 60_000) {
+			await closeWindowProcess(pid);
+			throw new Error('Ubuntu did not finish installing within 30 minutes');
+		}
+		const min = Math.floor((Date.now() - t0) / 60_000);
+		onProgress?.(`Installing Ubuntu for the built-in run environment (${min} min so far). The window shows the download and closes by itself when done…`);
+	}
 }
 
-/** Enable the WSL ENGINE (+ Ubuntu) for the first time, FROM THE APP. Uses the EXACT same
- *  command the old exe installer's finish-page item ran (see build/win32/code.iss), just
- *  moved into the first-run prompt so a Store/MSIX build - which cannot run installer
- *  scripts - can still set WSL up, and so the reboot guidance shows in Qoka's unified
- *  styled prompt instead of the old mismatched native MsgBox.
- *  `wsl --install --web-download -d Ubuntu --no-launch` turns on the Windows VM-platform /
- *  WSL features and installs the Ubuntu distro; enabling those features needs ADMIN (UAC)
- *  and a reboot, so we self-elevate via PowerShell (an elevated cmd runs it and `pause`s so
- *  a fast failure stays readable). --no-launch skips Ubuntu's interactive account OOBE
- *  (Qoka opens that on the next launch, after the reboot). Resolves when the elevated
- *  window closes; rejects if the user declines UAC. */
+/** Enable the WSL ENGINE (+ Ubuntu) for the first time, FROM THE APP. Same command the
+ *  old exe installer's finish-page item ran (`wsl --install --web-download -d Ubuntu
+ *  --no-launch`), moved into the first-run prompt so a Store/MSIX build - which cannot run
+ *  installer scripts - can still set WSL up. Enabling the WSL features needs ADMIN (UAC),
+ *  so it runs in a self-elevated window (UBUNTU_INSTALL_WINDOW_PS), which closes itself
+ *  once Ubuntu is registered and otherwise stays open for the user to read.
+ *
+ *  Qoka cannot close an elevated window, so it also watches the registration itself and
+ *  returns once Ubuntu has been registered for 45 s, even if the window is somehow still
+ *  open - the install is done, the user should not keep waiting on it. Rejects if the user
+ *  declines UAC. */
 export async function installWslEngine(): Promise<void> {
-	// Static command (no interpolation) - identical to build/win32/code.iss's [Run] item:
-	// elevate cmd, run wsl --install (engine + Ubuntu), hold with pause.
-	const ps = "Start-Process cmd.exe -ArgumentList '/c','wsl --install --web-download -d Ubuntu --no-launch & pause' -Verb RunAs -Wait";
-	await execFileAsync(
+	const ps = `Start-Process -FilePath powershell.exe -ArgumentList ${installWindowArgs()} -Verb RunAs -Wait`;
+	const run = execFileAsync(
 		'powershell.exe',
 		['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps],
-		{ windowsHide: true, timeout: 20 * 60_000 },
+		{ windowsHide: true, timeout: 60 * 60_000 },
 	);
+	run.catch(() => { /* handled by the race below; also covers a late rejection after the watch won */ });
+	let done = false;
+	const watch = (async () => {
+		let since = 0;
+		while (!done) {
+			await sleep(5000);
+			if (done) { return; }
+			if (!await ubuntuRegistered()) { since = 0; continue; }
+			if (!since) { since = Date.now(); }
+			else if (Date.now() - since >= 45_000) {
+				console.log('[qoka-timing] WSL install: Ubuntu registered; continuing without waiting for the install window');
+				return;
+			}
+		}
+	})();
+	try {
+		await Promise.race([run, watch]);
+	} finally {
+		done = true;
+	}
 }
 
 /** The distro's default login user (set by Ubuntu's first-run account step).
@@ -341,12 +450,54 @@ export async function runAsRoot(distro: string, script: string, timeoutMs = PROV
 	return stripNuls(stdout);
 }
 
-/** Open an interactive WSL terminal so the user can complete the distro's
- *  first-run account creation. Best-effort; never throws. */
-export async function launchDistroTerminal(distro: string): Promise<void> {
+/** Open an interactive WSL window so the user can complete the distro's first-run
+ *  account creation. Returns the window's PID so Qoka can close it once the account
+ *  exists (undefined if it could not tell). Best-effort; never throws. */
+export async function launchDistroTerminal(distro: string): Promise<number | undefined> {
 	try {
-		// `start` returns immediately, opening the distro in a new console window.
-		await execFileAsync('cmd.exe', ['/c', 'start', '', 'wsl.exe', '-d', distro], { windowsHide: true, timeout: 10_000 });
+		const ps = `(Start-Process -FilePath wsl.exe -ArgumentList '-d',${psQuote(distro)} -PassThru).Id`;
+		const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 20_000 });
+		const pid = parseInt(String(stdout).trim(), 10);
+		return pid > 0 ? pid : undefined;
+	} catch {
+		try {
+			// Fallback: the old way (no PID, so the window is not closed automatically).
+			await execFileAsync('cmd.exe', ['/c', 'start', '', 'wsl.exe', '-d', distro], { windowsHide: true, timeout: 10_000 });
+		} catch { /* best-effort */ }
+		return undefined;
+	}
+}
+
+/** The Ubuntu account as it actually exists, read as root (so it does not depend on the
+ *  distro's DEFAULT user, which the new-format Ubuntu only applies after a restart):
+ *   - none    : no regular user (UID 1000-59999 with a login shell) yet
+ *   - pending : the user exists but has no password yet (the account step is still going)
+ *   - ready   : user + password set; `confDefault` is the [user] default in /etc/wsl.conf
+ *  undefined when it could not be read (the caller simply asks again). */
+export async function accountState(distro: string): Promise<{ state: 'none' | 'pending' | 'ready'; user?: string; uid?: number; confDefault?: string } | undefined> {
+	const script = [
+		`u=$(awk -F: '$3>=1000 && $3<60000 && $7 !~ /(nologin|false)$/ {print $1; exit}' /etc/passwd)`,
+		`if [ -z "$u" ]; then echo QOKA_ACCT none; exit 0; fi`,
+		`h=$(awk -F: -v u="$u" '$1==u {print $2}' /etc/shadow)`,
+		`case "$h" in ''|'!'*|'*'*) echo "QOKA_ACCT pending $u"; exit 0;; esac`,
+		`d=$(awk -F= '/^[[:space:]]*\\[/ {s=$0} s ~ /\\[user\\]/ && $1 ~ /^[[:space:]]*default[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' /etc/wsl.conf 2>/dev/null)`,
+		`echo "QOKA_ACCT ready $u $(id -u "$u") \${d:--}"`,
+	].join('\n');
+	try {
+		const out = await runAsRoot(distro, script, 20_000);
+		const m = out.match(/QOKA_ACCT (none|pending|ready)(?: (\S+))?(?: (\d+))?(?: (\S+))?/);
+		if (!m) { return undefined; }
+		const state = m[1] as 'none' | 'pending' | 'ready';
+		return { state, user: m[2], uid: m[3] ? Number(m[3]) : undefined, confDefault: m[4] && m[4] !== '-' ? m[4] : undefined };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Stop ONE distro (not the whole WSL VM) so it re-reads /etc/wsl.conf on its next start. */
+export async function terminateDistro(distro: string): Promise<void> {
+	try {
+		await execFileAsync(wslExePath(), ['--terminate', distro], { windowsHide: true, env: WSL_ENV, timeout: 30_000 });
 	} catch {
 		/* best-effort */
 	}
@@ -411,6 +562,11 @@ export function provisionScript(user: string, pubKey: string, repoDir: string): 
 	const u = user;
 	return [
 		...aptPrelude(),
+		// Diagnostics only: if another apt/dpkg (e.g. Ubuntu's own first-boot automatic
+		// update) is already running, the installs below wait for its lock - say so, so a
+		// slow first setup can be traced to it from the timing log.
+		'busy=$(pgrep -l -f "unattended-upgr|apt.systemd.daily|apt-get|dpkg" 2>/dev/null | awk \'{print $2}\' | sort -u | tr "\\n" " " || true)',
+		'if [ -n "$busy" ]; then echo "QOKA_PROVISION_NOTE: apt/dpkg already running at start: $busy"; fi',
 		// A freshly-installed WSL/Ubuntu often has a broken or empty /etc/resolv.conf,
 		// so apt cannot resolve the Ubuntu mirrors and EVERY install fails ("Temporary
 		// failure resolving archive.ubuntu.com") - the common cause of "local server

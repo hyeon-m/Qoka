@@ -15,7 +15,7 @@ import { LOCAL_VM_ID, SshProfile, hostVmLimits } from '../common/types';
 import { Provisioner, ProgressFn } from './provisioner';
 import { buildFatSeedImage } from './fatSeed';
 import { SshService } from '../ssh/sshService';
-import { wslAvailable, listDistros, listDistrosStrict, registryDistros, defaultUserOnce, isWslServiceError, pickDistro, installUbuntuDistro, defaultUser, runAsRoot, launchDistroTerminal, provisionScript, dockerProvisionScript, dockerKeeperScript, keeperScript, wslExePath, wslShutdown } from './wsl';
+import { wslAvailable, listDistros, listDistrosStrict, registryDistros, defaultUserOnce, isWslServiceError, pickDistro, installUbuntuDistro, defaultUser, runAsRoot, launchDistroTerminal, accountState, terminateDistro, closeWindowProcess, provisionScript, dockerProvisionScript, dockerKeeperScript, keeperScript, wslExePath, wslShutdown } from './wsl';
 import { windowsToWsl } from '../common/dockerEnv';
 import { ensureWorkspaceScaffold } from '../common/workspaceSync';
 
@@ -342,23 +342,54 @@ export class VMManager {
 		try { fs.rmSync(this.wslAccountFile, { force: true }); } catch { /* best-effort */ }
 	}
 
-	/** After opening the Ubuntu OOBE window, wait for the user to create their
-	 *  account (the distro's default user flips from `root` to a real name). Polls
-	 *  until it appears, so the server start can continue automatically the moment
-	 *  the account exists - no manual "Set up now" retry. Rejects after a generous
-	 *  timeout so a user who never finishes isn't left waiting forever. */
-	private async waitForUbuntuAccount(distro: string): Promise<string> {
+	/** After opening the Ubuntu OOBE window, wait for the user to create their account,
+	 *  then close that window and return the user name.
+	 *
+	 *  Reads the account itself as root (accountState), NOT the distro's default user: the
+	 *  new-format Ubuntu records the default user in /etc/wsl.conf, which only applies after
+	 *  the distro restarts, so the default user could read `root` long after the account was
+	 *  made and the loader never cleared. Done = the user has a password AND the default user
+	 *  has been recorded (wsl.conf [user] default, or the registry DefaultUid an old-format
+	 *  launcher writes) - the account step's last action, so closing the window then cuts
+	 *  nothing short. If the default is never recorded, go on 30 s after the password anyway. */
+	private async waitForUbuntuAccount(distro: string, windowPid: number | undefined): Promise<string> {
 		// No time limit: creating the account is the user's step, and the loader stays up
 		// until it is done (they can still press "Continue without the run environment",
 		// which stops setup and ends this wait). Each poll is ONE quick read - a slow or
 		// failed read just means "ask again" - so a new account is noticed within seconds.
+		let readySince = 0;
 		for (;;) {
 			await new Promise(r => setTimeout(r, 3000));
 			if (this._status !== 'provisioning') { throw new AccountWaitStopped(); }
-			const u = await defaultUserOnce(distro);
+			const a = await accountState(distro);
 			if (this._status !== 'provisioning') { throw new AccountWaitStopped(); }
-			if (u && u !== 'root') { return u; }
+			if (a?.state !== 'ready' || !a.user) { readySince = 0; continue; }
+			if (!readySince) { readySince = Date.now(); }
+			const regUid = (await registryDistros())?.find(d => d.name === distro)?.defaultUid;
+			const recorded = a.confDefault === a.user || (regUid !== undefined && regUid === a.uid);
+			if (!recorded && Date.now() - readySince < 30_000) { continue; }
+			console.log(`[qoka-timing] Ubuntu account ${a.user} ready (default recorded: ${recorded ? (a.confDefault === a.user ? 'wsl.conf' : 'registry') : 'no, waited 30s'}); closing the account window`);
+			await new Promise(r => setTimeout(r, 2000));
+			if (windowPid) { await closeWindowProcess(windowPid); }
+			return a.user;
 		}
+	}
+
+	/** The account exists but the distro's DEFAULT user still reads `root` (the new-format
+	 *  Ubuntu's wsl.conf default applies only on the next start): restart just this distro
+	 *  once so anything run without an explicit user - e.g. a terminal the user opens - runs
+	 *  as them, not root. Skipped when the default already applies. */
+	private async applyDefaultUser(distro: string, user: string, progress: ProgressFn): Promise<void> {
+		const now = await defaultUserOnce(distro);
+		if (now !== 'root') {
+			console.log(`[qoka-timing] Ubuntu default user is ${now ?? '(unread)'}; no restart needed`);
+			return;
+		}
+		progress('Finishing the Ubuntu account setup…');
+		const t0 = Date.now();
+		await terminateDistro(distro);
+		const after = await defaultUserOnce(distro, 60_000);
+		console.log(`[qoka-timing] Ubuntu default user was root for ${user}; restarted the distro in ${Date.now() - t0}ms, default user now ${after ?? '(unread)'}`);
 	}
 
 	/** Windows boot path: provision a WSL2 Ubuntu distro (openssh-server + docker)
@@ -402,7 +433,7 @@ export class VMManager {
 			this.set('provisioning');
 			progress('Installing Ubuntu for the built-in run environment (one-time; this can take a few minutes)…');
 			try {
-				await installUbuntuDistro();
+				await installUbuntuDistro(progress);
 			} catch (e) {
 				throw new Error(`Could not install Ubuntu for the built-in run environment: ${e instanceof Error ? e.message : String(e)}. Check your internet connection, or run "wsl --install -d Ubuntu" in a terminal, then try again.`);
 			}
@@ -436,11 +467,20 @@ export class VMManager {
 		// exists this whole branch is skipped and we boot straight away.)
 		let user = await defaultUser(distro);
 		if (!user || user === 'root') {
-			this.forgetWslAccount();
-			await launchDistroTerminal(distro);
-			this.set('provisioning');
-			progress('Create your Ubuntu username and password in the window that just opened - setup will continue automatically…');
-			user = await this.waitForUbuntuAccount(distro);
+			// The default user can still read root after the account was made (see
+			// waitForUbuntuAccount), so look for the account itself before opening the window.
+			const existing = await accountState(distro);
+			if (existing?.state === 'ready' && existing.user) {
+				user = existing.user;
+				console.log(`[qoka-timing] Ubuntu account ${user} exists but the default user reads root`);
+			} else {
+				this.forgetWslAccount();
+				const windowPid = await launchDistroTerminal(distro);
+				this.set('provisioning');
+				progress('Create your Ubuntu username and password in the window that just opened. It closes by itself when done, and setup continues automatically…');
+				user = await this.waitForUbuntuAccount(distro, windowPid);
+			}
+			await this.applyDefaultUser(distro, user, progress);
 		}
 		this.rememberWslAccount(distro, user, distroId);
 
@@ -476,7 +516,7 @@ export class VMManager {
 		progress('Installing the SSH server and Python tools (first time only, a minute or two)…');
 		const provT0 = Date.now();
 		const out = await runAsRoot(distro, provisionScript(user, pub, repo));
-		console.log(`[qoka-timing] WSL core provisioning: ${Date.now() - provT0}ms${out.includes('QOKA_PROVISION_WARN') ? ` (${out.split('\n').filter(l => l.startsWith('QOKA_PROVISION_WARN')).join('; ')})` : ''}`);
+		console.log(`[qoka-timing] WSL core provisioning: ${Date.now() - provT0}ms${/QOKA_PROVISION_(WARN|NOTE)/.test(out) ? ` (${out.split('\n').filter(l => /^QOKA_PROVISION_(WARN|NOTE)/.test(l)).join('; ')})` : ''}`);
 		if (!out.includes('QOKA_PROVISION_OK')) {
 			throw new Error('Failed to set up the SSH server inside WSL. See the Qoka output for details.');
 		}
