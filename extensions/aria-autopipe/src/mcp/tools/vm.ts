@@ -39,9 +39,9 @@ function builtinFailureGuidance(reason: string): string {
 export const VM_TOOLS: ToolDefinition[] = [
 	{
 		name: 'start_server',
-		description: '(Re)start and VERIFY the ACTIVE run connection - the local run environment OR the SSH server selected in the Settings tab. Call this whenever code cannot run because the connection is not ready: the local run environment is not running, an SSH server is unreachable, or a run just failed with a connection/refused error. For the local run environment it boots or restarts it and confirms it actually answers over SSH; for an SSH server it re-tests the connection and reports the endpoint. If the local run environment repeatedly fails to start on Windows, it tells you to check that WSL AND a Linux distribution (Ubuntu) are installed. Call this instead of asking the user to press a button. After it reports the connection is up, retry the run.',
-		inputSchema: { type: 'object', properties: {} },
-		handler: async () => {
+		description: '(Re)start and VERIFY the ACTIVE run connection - the local run environment OR the SSH server selected in the Settings tab. Call this whenever code cannot run because the connection is not ready: the local run environment is not running, an SSH server is unreachable, or a run just failed with a connection/refused error. For the local run environment it boots or restarts it and confirms it actually answers over SSH; for an SSH server it re-tests the connection and reports the endpoint. If the local run environment repeatedly fails to start on Windows, it tells you to check that WSL AND a Linux distribution (Ubuntu) are installed. Call this instead of asking the user to press a button. After it reports the connection is up, retry the run. reset: true fully restarts the local run environment (on Windows `wsl --shutdown`, which keeps all files but STOPS every background run in it) - only when a run_code result said Qoka held back an automatic restart because background runs were going, and the user agreed.',
+		inputSchema: { type: 'object', properties: { reset: { type: 'boolean', description: 'Full restart of the local run environment, stopping its background runs. Only after the user agreed to it.' } } },
+		handler: async (args: Record<string, unknown> = {}) => {
 			const { config, ssh } = services();
 
 			// SSH server is the active target: don't touch the local run environment -
@@ -68,6 +68,10 @@ export const VM_TOOLS: ToolDefinition[] = [
 			try {
 				let ok = false;
 				try {
+					if (args.reset === true) {
+						console.log('[qoka-timing] recover: full restart requested via start_server reset');
+						await services().vm.recover();
+					}
 					const ep = await ensureBuiltinServer();
 					ok = await isReachable(ep);
 					if (!ok) {

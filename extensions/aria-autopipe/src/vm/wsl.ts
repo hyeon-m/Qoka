@@ -165,12 +165,32 @@ export function isWslServiceError(e: unknown): boolean {
  *  failure the caller can reset, instead of an empty list that reads as "no distro
  *  installed" (which wrongly sent Qoka down the "install Ubuntu" path). */
 export async function listDistrosStrict(): Promise<string[]> {
-	const { stdout } = await execFileAsync(wslExePath(), ['--list', '--quiet'], { windowsHide: true, env: WSL_ENV, timeout: 15_000 });
-	return stripNuls(stdout)
-		.split('\n')
-		.map(l => l.trim())
-		.filter(Boolean)
-		.filter(name => !/^docker-desktop/i.test(name));
+	let stdout: string;
+	try {
+		({ stdout } = await execFileAsync(wslExePath(), ['--list', '--quiet'], { windowsHide: true, env: WSL_ENV, timeout: 15_000 }));
+	} catch (e) {
+		// "No distributions installed" is an answer, not a failure: an empty list.
+		if (noDistrosCode(e)) { return []; }
+		throw e;
+	}
+	const lines = stripNuls(stdout).split('\n').map(l => l.trim()).filter(Boolean);
+	// wsl.exe can print an error with exit code 0 (e.g. right after `wsl --shutdown`, while the
+	// service restarts). Its text is localized, but its code (`Wsl/...`, `E_...`, `0x8...`) is
+	// not - and no distro name has one. An error printed instead of the list must NOT read as
+	// "Ubuntu is missing" (that sent Qoka into reinstalling an installed Ubuntu).
+	if (lines.some(l => /\bWsl\//i.test(l) || /\bE_[A-Z_]{3,}\b/.test(l) || /\b0x8[0-9a-fA-F]{7}\b/.test(l))) {
+		if (noDistrosCode(lines.join('\n'))) { return []; }
+		throw new Error(`wsl --list returned an error instead of the distro list (Wsl/Service): ${lines.join(' ').slice(0, 300)}`);
+	}
+	return lines.filter(name => !/^docker-desktop/i.test(name));
+}
+
+/** True when wsl.exe's output/error is WSL's "no distributions installed" code (not localized). */
+function noDistrosCode(e: unknown): boolean {
+	const err = e as { stderr?: unknown; stdout?: unknown; message?: unknown };
+	const text = stripNuls([err?.message, err?.stderr, err?.stdout, typeof e === 'string' ? e : '']
+		.map(v => (typeof v === 'string' ? v : '')).join(' '));
+	return /WSL_E_DEFAULT_DISTRO_NOT_FOUND|WSL_E_DISTRO_NOT_FOUND|ERROR_NO_DISTRIBUTIONS/i.test(text);
 }
 
 /**
@@ -194,11 +214,11 @@ export async function listDistrosFromRegistry(): Promise<string[] | undefined> {
  *  `{GUID}` key name). WSL creates a NEW ID every time a distro is registered, so the ID
  *  tells a reinstalled "Ubuntu" apart from the one that was there before. Same rules
  *  and `undefined` semantics as listDistrosFromRegistry. */
-export async function registryDistros(timeoutMs = 5_000): Promise<{ name: string; id: string; defaultUid?: number }[] | undefined> {
+export async function registryDistros(timeoutMs = 5_000): Promise<{ name: string; id: string; defaultUid?: number; disk: boolean }[] | undefined> {
 	if (process.platform !== 'win32') { return undefined; }
 	try {
 		const { stdout } = await rawExecFileAsync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss', '/s'], { windowsHide: true, timeout: timeoutMs });
-		const found: { name: string; id: string; defaultUid?: number }[] = [];
+		const found: { name: string; id: string; defaultUid?: number; disk: boolean }[] = [];
 		// One block per key: a "HKEY_..." header line, then "    Name    REG_TYPE    data".
 		for (const block of stripNuls(stdout).split(/\n\s*\n/)) {
 			const vals = new Map<string, string>();
@@ -219,7 +239,11 @@ export async function registryDistros(timeoutMs = 5_000): Promise<{ name: string
 			// launcher records at account creation. The new-format Ubuntu writes /etc/wsl.conf instead.
 			const uid = vals.get('DefaultUid');
 			const defaultUid = uid && /^0x[0-9a-f]+$/i.test(uid) ? parseInt(uid, 16) : undefined;
-			if (present) { found.push({ name, id, defaultUid }); }
+			// A fully-installed registration (State = 1) counts even when the disk check fails:
+			// reg.exe prints the path in the console code page, so a user folder with non-ASCII
+			// characters (e.g. a Korean name) can read as a path that "does not exist". `disk`
+			// keeps the result for callers that must see the file itself (the install watcher).
+			found.push({ name, id, defaultUid, disk: present });
 		}
 		return found.filter(d => !/^docker-desktop/i.test(d.name));
 	} catch {
@@ -282,7 +306,7 @@ function installWindowArgs(): string {
 
 /** Ubuntu is registered as fully installed with its disk present (registry only, cheap). */
 async function ubuntuRegistered(): Promise<boolean> {
-	return !!pickDistro((await registryDistros())?.map(d => d.name) ?? []);
+	return !!pickDistro((await registryDistros())?.filter(d => d.disk).map(d => d.name) ?? []);
 }
 
 /** True while a Windows process with this PID exists. */

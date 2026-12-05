@@ -65,6 +65,10 @@ const VFKIT_HOST_MOUNT = '/mnt/mac';
 // on a hardware-accelerated boot; the extra headroom only matters for slow ones.
 const READY_TIMEOUT_MS = 360_000;
 
+/** Installing Ubuntu failed and a re-check still finds no Ubuntu: surfaced as is, never retried
+ *  through a `wsl --shutdown` reset (which cannot install anything). */
+class UbuntuInstallFailed extends Error { }
+
 /** Waiting for the Ubuntu account ended because setup was stopped (the user chose to
  *  continue without the run environment, or the app is closing) - not a WSL failure. */
 class AccountWaitStopped extends Error {
@@ -260,6 +264,9 @@ export class VMManager {
 				// without / app closing) - not a WSL failure. Never `wsl --shutdown` here: it
 				// would close the account window the user may still be typing in.
 				if (first instanceof AccountWaitStopped) { throw first; }
+				// Installing Ubuntu failed (and a re-check still finds none): a reset cannot install
+				// it, and `wsl --shutdown` would only stop whatever else runs in WSL.
+				if (first instanceof UbuntuInstallFailed) { throw first; }
 				// A WSL start failure is often a stuck lightweight VM (e.g.
 				// `Wsl/Service/E_UNEXPECTED` after an idle timeout). Reset it ONCE with a
 				// data-safe `wsl --shutdown` (never --unregister) and retry, so the user
@@ -435,9 +442,16 @@ export class VMManager {
 			try {
 				await installUbuntuDistro(progress);
 			} catch (e) {
-				throw new Error(`Could not install Ubuntu for the built-in run environment: ${e instanceof Error ? e.message : String(e)}. Check your internet connection, or run "wsl --install -d Ubuntu" in a terminal, then try again.`);
+				// The install can fail BECAUSE Ubuntu is already there (wsl.exe: "already exists",
+				// in the user's language). Look again before calling it a failure: if Ubuntu is
+				// registered now, carry on with it.
+				const again = pickDistro((await registryDistros())?.map(d => d.name) ?? []) ?? pickDistro(await listDistros());
+				console.log(`[qoka-timing] Ubuntu install failed (${e instanceof Error ? e.message.slice(0, 160) : String(e)}); re-check: ${again ?? 'still missing'}`);
+				if (!again) {
+					throw new UbuntuInstallFailed(`Could not install Ubuntu for the built-in run environment: ${e instanceof Error ? e.message : String(e)}. Check your internet connection, or run "wsl --install -d Ubuntu" in a terminal, then try again.`);
+				}
 			}
-			distro = pickDistro(await listDistrosStrict());
+			distro = pickDistro((await registryDistros())?.map(d => d.name) ?? []) ?? pickDistro(await listDistrosStrict());
 			if (!distro) {
 				throw new Error('Ubuntu was installed but is not registered yet. Open "Ubuntu" from the Start menu once, then click "Set up now" again.');
 			}

@@ -19,6 +19,7 @@ import {
 	RunJob, jobBodyScript, jobLaunchScript, jobStatusScript, jobStopScript, jobCleanupScript, parseJobStatus,
 	saveJob, loadJob, listJobs, humanDuration, JobStatus, JOB_STATE_FILES,
 } from './runJobs';
+import { FailureSignal, failureSignal, decideRecovery, activeBuiltInJobs, probeScript, PROBE_OK, healthyNote, blockedNote } from './wslRecovery';
 
 /**
  * qoka-run MCP: run a short, self-contained script on the Qoka local run environment
@@ -237,23 +238,32 @@ function projectSandboxKey(root: string): string {
 	return `${base}-${hash}`;
 }
 
-/** Heuristic: does a run's stderr look like a DEGRADED WSL instance (read-only fs,
- *  I/O / bus error) - the state a `wsl --shutdown` reset fixes - rather than an
- *  ordinary code error? Deliberately narrow so a normal failure never triggers a VM
- *  reset. */
-function looksLikeDegradedWsl(stderr: string): boolean {
-	const s = (stderr || '').toLowerCase();
-	return s.includes('read-only file system')
-		|| s.includes('input/output error')
-		|| s.includes('bus error')
-		|| s.includes('cannot allocate memory')
-		|| s.includes('structure needs cleaning')
-		// WSL SERVICE / lightweight-VM wedge (idle-timeout etc.): a `wsl --shutdown`
-		// reset clears these, so treat them as degraded and recover rather than
-		// relaying the raw error.
-		|| s.includes('e_unexpected')
-		|| s.includes('wsl/service')
-		|| s.includes('the wsl service');
+/** A run on the built-in environment failed in a way that MIGHT mean the environment itself is
+ *  broken (see wslRecovery.ts). Probe it first; reset it (`VMManager.recover`: stop + on Windows
+ *  `wsl --shutdown` + start - keeps all data, never --unregister) only when it really does not
+ *  answer and no background run would be killed by the reset. Returns whether it was reset, and
+ *  a note for the AI when it was not. Every decision is logged as one [qoka-timing] line. */
+async function checkBuiltInAfterFailure(
+	ep: Awaited<ReturnType<typeof resolveRunTarget>>['profile'],
+	signal: FailureSignal,
+	probePaths: string[],
+	wsRoot: string | undefined,
+	timeoutS: number,
+): Promise<{ reset: boolean; note?: string }> {
+	let probeOk = false;
+	for (let attempt = 0; attempt < 2 && !probeOk; attempt++) {
+		try {
+			const pr = await services().ssh.run(ep, probeScript(probePaths), { timeoutMs: 15_000 });
+			probeOk = pr.exitCode === 0 && pr.stdout.includes(PROBE_OK);
+		} catch { /* not answering */ }
+	}
+	const jobs = probeOk ? [] : activeBuiltInJobs(listJobs(wsRoot));
+	const decision = decideRecovery(probeOk, jobs.length);
+	console.log(`[qoka-timing] recover check: reason=${signal}, probe=${probeOk ? 'ok' : 'fail'}, jobs=${jobs.length} -> ${decision === 'reset' ? 'shutdown' : 'skip'}`);
+	if (decision === 'healthy') { return { reset: false, note: healthyNote(signal, timeoutS) }; }
+	if (decision === 'blocked-by-jobs') { return { reset: false, note: blockedNote(jobs) }; }
+	await services().vm.recover();
+	return { reset: true };
 }
 
 /** Heuristic: does a FAILED run's stderr say a tool / command / package is simply
@@ -459,6 +469,10 @@ export const RUN_TOOLS: ToolDefinition[] = [
 				// local) and needs no copy-back. True for BOTH WSL and vfkit whenever a
 				// project is open; a remote SSH host has no such mount and still copies back.
 				const mounted = isBuiltIn && !!wsRoot && isMountedRepo(ep);
+				// Folders the failure probe (checkBuiltInAfterFailure) must also reach: the
+				// project mount a mounted run writes into, so a broken /mnt link is not taken for
+				// a healthy environment.
+				const probePaths = mounted && wsRoot ? [isWslBuiltin ? windowsToWsl(wsRoot) : workspacePathsFor(ep).repo_path] : [];
 				// Per-project sandbox key (WSL bubblewrap home). Falls back to a shared
 				// scratch sandbox when no project is open.
 				const projectKey = wsRoot ? projectSandboxKey(wsRoot) : '_scratch';
@@ -644,17 +658,27 @@ export const RUN_TOOLS: ToolDefinition[] = [
 					const launch = jobLaunchScript(runDirExpr, file, encoded, jobBodyScript(guard, runDirExpr, execBlock), META_MARK);
 					let lr: Awaited<ReturnType<typeof ssh.run>> | undefined;
 					let launchEp = ep;
+					let launchErr: unknown;
 					try {
 						lr = await ssh.run(ep, launch, { timeoutMs: 60_000 });
 					} catch (e) {
 						if (!isBuiltIn) { throw e; }
+						launchErr = e;
 					}
-					if (!lr || (isBuiltIn && looksLikeDegradedWsl(lr.stderr))) {
-						// Same one-time recovery as a normal run (see below), then start it again.
-						await services().vm.recover();
-						launchEp = (await resolveRunTarget()).profile;
-						lr = await ssh.run(launchEp, launch, { timeoutMs: 60_000 });
+					const launchSignal = isBuiltIn ? failureSignal(launchErr, lr?.stderr) : undefined;
+					if (launchSignal) {
+						// Same check as a normal run (see below): reset only a run environment that
+						// really does not answer, then start it again.
+						const chk = await checkBuiltInAfterFailure(ep, launchSignal, probePaths, wsRoot || undefined, 60);
+						if (chk.reset) {
+							launchEp = (await resolveRunTarget()).profile;
+							lr = await ssh.run(launchEp, launch, { timeoutMs: 60_000 });
+						} else if (!lr) {
+							const m = launchErr instanceof Error ? launchErr.message : String(launchErr);
+							return errorResult(`run_code could not start the background run on ${target}: ${m}\n\n${chk.note ?? ''}`);
+						}
 					}
+					if (!lr) { throw launchErr ?? new Error('the background run could not be started'); }
 					if (lr.exitCode === 97) {
 						return errorResult(`run_code could not create its run directory on ${target}: ${lr.stderr.trim() || 'mkdir failed'}. Check the account has a writable home directory there.`);
 					}
@@ -702,31 +726,41 @@ export const RUN_TOOLS: ToolDefinition[] = [
 					"ls -1p 2>/dev/null | grep -v '/$'",
 					'exit $__rc',
 				].join('\n');
-				// Run once. If the built-in WSL run environment is DEGRADED (a dropped
-				// connection, or a read-only / I/O / bus-error signature - what a manual
-				// `wsl --shutdown` fixes), reset it ONCE via VMManager.recover (stop +
-				// wsl --shutdown + start; keeps ALL data, never --unregister) and retry
-				// with a fresh endpoint. The user never touches a terminal. A normal code
-				// error is NOT degraded, so it never triggers a reset.
+				// Run once. If it fails in a way that MIGHT mean the built-in run environment
+				// itself is broken (connection lost, time limit, read-only / I/O / bus-error or
+				// WSL-service stderr, out of memory), checkBuiltInAfterFailure probes it and resets
+				// it ONCE (stop + wsl --shutdown + start; keeps ALL data) only when it really does
+				// not answer and no background run would be killed - then the run is retried on a
+				// fresh endpoint. Otherwise the result carries a note saying what happened instead.
+				// A normal code error is none of these, so it never even probes.
 				const runScript = (endpoint: typeof ep) => ssh.run(endpoint, script, { timeoutMs });
-				let r: Awaited<ReturnType<typeof ssh.run>>;
-				let degraded = false;
+				let r: Awaited<ReturnType<typeof ssh.run>> | undefined;
+				let firstErr: unknown;
+				let recoveryNote: string | undefined;
 				try {
 					r = await runScript(ep);
-					degraded = isBuiltIn && looksLikeDegradedWsl(r.stderr);
 				} catch (execErr) {
 					if (!isBuiltIn) { throw execErr; }
-					r = undefined as unknown as Awaited<ReturnType<typeof ssh.run>>;
-					degraded = true; // a thrown error on the built-in WSL = treat as degraded
+					firstErr = execErr;
 				}
-				if (degraded) {
-					try {
-						await services().vm.recover();
-						const fresh = await resolveRunTarget();
-						r = await runScript(fresh.profile);
-					} catch (recoverErr) {
-						if (!r) { throw recoverErr; } // no first result and retry failed - surface it
+				const signal = isBuiltIn ? failureSignal(firstErr, r?.stderr) : undefined;
+				if (signal) {
+					const chk = await checkBuiltInAfterFailure(ep, signal, probePaths, wsRoot || undefined, Math.round(timeoutMs / 1000));
+					if (chk.reset) {
+						try {
+							const fresh = await resolveRunTarget();
+							r = await runScript(fresh.profile);
+						} catch (recoverErr) {
+							if (!r) { throw recoverErr; } // no first result and retry failed - surface it
+						}
+					} else {
+						recoveryNote = chk.note;
 					}
+				}
+				if (!r) {
+					const m = firstErr instanceof Error ? firstErr.message : String(firstErr);
+					if (recoveryNote) { return errorResult(`run_code on ${target} failed: ${m}\n\n${recoveryNote}`); }
+					throw firstErr instanceof Error ? firstErr : new Error(m);
 				}
 				if (r.exitCode === 97) {
 					return errorResult(`run_code could not create its run directory on ${target}: ${r.stderr.trim() || 'mkdir failed'}. Check the account has a writable home directory there.`);
@@ -764,6 +798,9 @@ export const RUN_TOOLS: ToolDefinition[] = [
 				lines.push(stdout.trim() ? cap(stdout, STDOUT_CAP) : '(empty)');
 				if (r.stderr.trim()) {
 					lines.push('', 'stderr:', cap(r.stderr, STDERR_CAP));
+				}
+				if (recoveryNote) {
+					lines.push('', recoveryNote);
 				}
 				if (produced.length) {
 					lines.push('', `Files produced: ${produced.join(', ')}`);
