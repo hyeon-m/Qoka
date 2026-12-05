@@ -108,6 +108,16 @@ jobs:
           fi
           [ -x "$T/python/bin/python3" ] && echo "$T/python/bin" >> "$GITHUB_PATH"
           echo "$T/bin" >> "$GITHUB_PATH"
+          # The native modules need a recent clang/SDK. When the selected Xcode is older than 16
+          # and the Command Line Tools are newer, build with those (DEVELOPER_DIR, no xcode-select).
+          XV="$(xcodebuild -version 2>/dev/null | awk 'NR==1{split($2,v,"."); print v[1]}')"
+          CLT=/Library/Developer/CommandLineTools
+          if [ "${XV:-0}" -lt 16 ] && ls "$CLT"/SDKs/MacOSX2[6-9]*.sdk "$CLT"/SDKs/MacOSX1[5-9]*.sdk >/dev/null 2>&1; then
+            echo "DEVELOPER_DIR=$CLT" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$CLT"
+            echo "Using $CLT (Xcode $XV is too old)"
+          fi
+          xcrun clang --version | head -1; xcrun --show-sdk-version; xcrun --find notarytool; xcrun --find stapler
 
       - name: Clone
         shell: bash
