@@ -21,11 +21,11 @@ on:
     inputs:
       source_tag:
         description: 'Existing app tag to build from (the source tree).'
-        default: 'qoka-v0.4.10'
+        default: 'qoka-v0.4.24'
         required: true
       release_tag:
         description: 'Tag for THIS release. Must NOT match qoka-v* or it would trigger the normal build.'
-        default: 'qoka-0.4.10-intel'
+        default: 'qoka-0.4.24-intel'
         required: true
       release_title:
         description: 'Release name shown on GitHub.'
@@ -36,7 +36,8 @@ permissions:
   contents: write
 
 jobs:
-  # Ensure the separate cross-arch release exists (no-op re-run guard).
+  # Ensure the separate cross-arch release exists (no-op re-run guard). --latest=false:
+  # GitHub Latest must stay the qoka-v* release that qoka.org serves.
   init:
     runs-on: ubuntu-latest
     env:
@@ -60,6 +61,7 @@ jobs:
           gh release create "${{ inputs.release_tag }}" \
             --target "${{ steps.resolve.outputs.sha }}" \
             --title "${{ inputs.release_title }}" \
+            --latest=false \
             --notes "Cross-arch installers for ${{ inputs.source_tag }} (Intel macOS + Windows ARM64). Windows is unsigned; cross-arch behaviour not validated on native hardware." \
             2>/dev/null || echo "Release ${{ inputs.release_tag }} already exists - reusing it."
 
