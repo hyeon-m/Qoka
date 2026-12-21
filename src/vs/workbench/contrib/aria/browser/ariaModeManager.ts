@@ -15,24 +15,33 @@ import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { ARIA_MODE_SETTING, AriaMode, AriaModeContextKey } from '../common/ariaConfiguration.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
-import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
-import { IHostService } from '../../../services/host/browser/host.js';
-import { localize } from '../../../../nls.js';
 import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
 import { setAriaExplorerAdvanced } from '../../files/browser/explorerViewlet.js';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
+import { ITerminalEditorService, ITerminalService } from '../../terminal/browser/terminal.js';
 
-// In easy mode the bottom panel (Terminal / Problems / Output …) is removed as
-// developer tooling, so its toggle shortcut Ctrl+` should do nothing instead of
-// popping an empty panel. A higher-weight no-op wins over the terminal toggle
-// only while `aria.mode == easy`; advanced mode keeps the default behaviour.
+// Qoka has one mode (Easy): there is no bottom panel (Terminal / Problems / Output …).
+// Ctrl+` (on the Mac too) opens a terminal in a window of its own instead, or brings
+// back the one already open.
 KeybindingsRegistry.registerCommandAndKeybindingRule({
-	id: 'aria.easyMode.suppressTerminalToggle',
+	id: 'aria.terminal.openWindow',
 	weight: KeybindingWeight.WorkbenchContrib + 50,
 	when: AriaModeContextKey.isEqualTo('easy'),
 	primary: KeyMod.CtrlCmd | KeyCode.Backquote,
 	mac: { primary: KeyMod.WinCtrl | KeyCode.Backquote },
-	handler: () => { /* no-op: easy mode has no bottom panel */ },
+	handler: async (accessor: ServicesAccessor) => {
+		const terminalService = accessor.get(ITerminalService);
+		const terminalEditorService = accessor.get(ITerminalEditorService);
+		const commandService = accessor.get(ICommandService);
+		const open = terminalEditorService.instances;
+		const last = open.length ? open[open.length - 1] : undefined;
+		if (last) {
+			await terminalService.focusInstance(last);
+			return;
+		}
+		await commandService.executeCommand('workbench.action.terminal.newInNewWindow');
+	},
 });
 // Note: ARIA_SWITCH_MODE_COMMAND keeps the original toggle-with-confirm semantics
 // for legacy callers; the new segmented status bar uses ARIA_SET_MODE_COMMAND
@@ -51,8 +60,6 @@ const PREV_COLOR_THEME_KEY = 'aria.prevColorTheme';
  *  window's project entry (the "other window's mode disappears" bug). Per-folder
  *  keys are independent, so a write only ever touches its own project. */
 const FOLDER_MODE_KEY_PREFIX = 'aria.mode.folder:';
-/** Legacy pre-split single JSON map. Read-only now, kept for one-time fallback. */
-const PER_FOLDER_MODE_KEY = 'aria.mode.perFolder';
 
 /** Stable key for the open project (the multi-root .code-workspace file, else
  *  the single folder URI). Undefined for an EMPTY workbench (no project). */
@@ -66,29 +73,6 @@ function folderModeKey(contextService: IWorkspaceContextService): string | undef
 
 function folderModeStorageKey(folderKey: string): string {
 	return FOLDER_MODE_KEY_PREFIX + folderKey;
-}
-
-/** The remembered mode for ONE folder. Reads that folder's own key; falls back
- *  to the legacy shared map (so a mode saved before the split is still honoured -
- *  it re-saves under the new key on the next change). */
-function readFolderMode(storageService: IStorageService, folderKey: string): AriaMode | undefined {
-	const own = storageService.get(folderModeStorageKey(folderKey), StorageScope.APPLICATION);
-	if (own === 'easy' || own === 'advanced') {
-		return own;
-	}
-	try {
-		const raw = storageService.get(PER_FOLDER_MODE_KEY, StorageScope.APPLICATION);
-		if (raw) {
-			const parsed = JSON.parse(raw);
-			const legacy = parsed && typeof parsed === 'object' ? parsed[folderKey] : undefined;
-			if (legacy === 'easy' || legacy === 'advanced') {
-				return legacy;
-			}
-		}
-	} catch {
-		// ignore malformed legacy data
-	}
-	return undefined;
 }
 
 /** Persist ONE folder's mode under its own key - never a shared map, so a write
@@ -173,13 +157,11 @@ export class AriaModeManager extends Disposable implements IWorkbenchContributio
 			// falls back to unset but this folder has a remembered mode, re-apply it
 			// (MEMORY). The re-apply fires another change that runs the normal path
 			// below with the restored value, so the mode survives the settings reload.
-			if (current !== 'easy' && current !== 'advanced') {
-				const key = folderModeKey(this.contextService);
-				const remembered = key ? readFolderMode(this.storageService, key) : undefined;
-				if (remembered === 'easy' || remembered === 'advanced') {
-					void this.configurationService.updateValue(ARIA_MODE_SETTING, remembered, {}, ConfigurationTarget.MEMORY, { donotNotifyError: true });
-					return;
-				}
+			// One mode: Easy. Anything else (a settings reload dropping the in-memory value, an old
+			// Advanced choice) is put back to Easy; that change runs this path again with 'easy'.
+			if (current !== 'easy') {
+				void this.configurationService.updateValue(ARIA_MODE_SETTING, 'easy', {}, ConfigurationTarget.MEMORY, { donotNotifyError: true });
+				return;
 			}
 			this.update(true);
 			// A mode change while a project is open is (almost always) a user
@@ -209,26 +191,13 @@ export class AriaModeManager extends Disposable implements IWorkbenchContributio
 	 *    folder's remembered mode (first open records the choice made at launch).
 	 */
 	private restoreFolderMode(): void {
+		// Qoka has one mode, Easy: a project remembered in Advanced opens in Easy too.
 		const key = folderModeKey(this.contextService);
-		if (!key) {
-			return; // EMPTY workbench - the Started overlay owns mode selection.
-		}
-		const stored = readFolderMode(this.storageService, key);
-		const current = this.configurationService.getValue<AriaMode>(ARIA_MODE_SETTING) ?? '';
-		if (stored === 'easy' || stored === 'advanced') {
-			if (stored !== current) {
-				// PER-WINDOW: apply this folder's mode as an in-memory (MEMORY)
-				// override, NOT a shared APPLICATION write. Two windows on different
-				// folders each want their OWN mode; writing the shared aria.mode made
-				// them flip-flop it on startup, which cascaded into concurrent
-				// settings.json writes ("File Modified Since") and hung the extension
-				// host (one window then showed no UI). MEMORY is window-scoped, not
-				// persisted, and re-applied every launch from the per-folder store, so
-				// the mode survives across restarts without a shared file write.
-				void this.configurationService.updateValue(ARIA_MODE_SETTING, stored, {}, ConfigurationTarget.MEMORY, { donotNotifyError: true });
-			}
-		} else if (current === 'easy' || current === 'advanced') {
-			savePerFolderMode(this.storageService, this.contextService, current);
+		if (key) { saveFolderMode(this.storageService, key, 'easy'); }
+		if ((this.configurationService.getValue<AriaMode>(ARIA_MODE_SETTING) ?? '') !== 'easy') {
+			// PER-WINDOW: an in-memory (MEMORY) value, not a shared settings write (two windows
+			// writing settings.json at startup hung the extension host before).
+			void this.configurationService.updateValue(ARIA_MODE_SETTING, 'easy', {}, ConfigurationTarget.MEMORY, { donotNotifyError: true });
 		}
 	}
 
@@ -501,62 +470,30 @@ export class AriaModeManager extends Disposable implements IWorkbenchContributio
 export const ARIA_SWITCH_MODE_COMMAND = 'aria.switchMode';
 export const ARIA_SET_MODE_COMMAND = 'aria.setMode';
 
+// Older callers: Qoka has one mode, so both only make sure the window is in Easy.
 CommandsRegistry.registerCommand(ARIA_SWITCH_MODE_COMMAND, async (accessor: ServicesAccessor) => {
-	const configurationService = accessor.get(IConfigurationService);
-	const dialogService = accessor.get(IDialogService);
-	const hostService = accessor.get(IHostService);
-
-	const current = configurationService.getValue<AriaMode>(ARIA_MODE_SETTING) ?? '';
-	const next: AriaMode = current === 'easy' ? 'advanced' : 'easy';
-
-	const result = await dialogService.confirm({
-		message: localize('aria.switchMode.confirm', "Switch to {0} mode? The window will reload to apply.", next),
-		primaryButton: localize('aria.switchMode.reload', "Reload"),
-	});
-	if (!result.confirmed) {
-		return;
-	}
-
-	// PER-WINDOW: MEMORY, not shared APPLICATION - a project window already holds a
-	// MEMORY mode override (see restoreFolderMode), which shadows APPLICATION, so a
-	// shared write would not even take effect here. The onDidChangeConfiguration
-	// listener saves the new mode to this folder's store before the reload, and
-	// restoreFolderMode re-applies it on the next launch.
-	await configurationService.updateValue(ARIA_MODE_SETTING, next, {}, ConfigurationTarget.MEMORY, { donotNotifyError: true });
-	await hostService.reload();
+	await setEasy(accessor);
 });
 
-CommandsRegistry.registerCommand(ARIA_SET_MODE_COMMAND, async (accessor: ServicesAccessor, mode: AriaMode) => {
-	if (mode !== 'easy' && mode !== 'advanced') {
-		return;
-	}
-	const configurationService = accessor.get(IConfigurationService);
-
-	const current = configurationService.getValue<AriaMode>(ARIA_MODE_SETTING) ?? '';
-	if (current === mode) {
-		return;
-	}
-
-	// Instant switch - no confirmation, no reload. The aria.mode context key
-	// updates immediately, which is enough for `when` clauses and view filters.
-	// (If later we add settings that are only read at startup, we can reload
-	// selectively from those code paths.)
-	// PER-WINDOW: MEMORY, not shared APPLICATION (see restoreFolderMode / the switch
-	// command). Window-scoped so a mode change in one window never disturbs another.
-	await configurationService.updateValue(ARIA_MODE_SETTING, mode, {}, ConfigurationTarget.MEMORY, { donotNotifyError: true });
+CommandsRegistry.registerCommand(ARIA_SET_MODE_COMMAND, async (accessor: ServicesAccessor, _mode?: AriaMode) => {
+	await setEasy(accessor);
 });
+
+async function setEasy(accessor: ServicesAccessor): Promise<void> {
+	const configurationService = accessor.get(IConfigurationService);
+	if ((configurationService.getValue<AriaMode>(ARIA_MODE_SETTING) ?? '') === 'easy') {
+		return;
+	}
+	// PER-WINDOW: MEMORY, not shared APPLICATION (see restoreFolderMode).
+	await configurationService.updateValue(ARIA_MODE_SETTING, 'easy', {}, ConfigurationTarget.MEMORY, { donotNotifyError: true });
+}
 
 export const ARIA_REMEMBER_MODE_COMMAND = 'aria.mode.rememberForFolder';
 
-// Persist a mode for a SPECIFIC project folder key (its URI string). Used by the
-// Started-overlay picker: it runs in an EMPTY window that has no folder key of its
-// own (folderModeKey === undefined), so the mode the user picks there would be lost
-// on the reload into the project. Saving it under the TARGET folder's key here lets
-// restoreFolderMode re-apply the picked mode when that project opens.
-CommandsRegistry.registerCommand(ARIA_REMEMBER_MODE_COMMAND, (accessor: ServicesAccessor, folderKey: string, mode: AriaMode) => {
-	if (!folderKey || (mode !== 'easy' && mode !== 'advanced')) {
+// The Started-overlay picker opens a project: it opens in Easy (the only mode).
+CommandsRegistry.registerCommand(ARIA_REMEMBER_MODE_COMMAND, (accessor: ServicesAccessor, folderKey: string, _mode?: AriaMode) => {
+	if (!folderKey) {
 		return;
 	}
-	const storageService = accessor.get(IStorageService);
-	saveFolderMode(storageService, folderKey, mode);
+	saveFolderMode(accessor.get(IStorageService), folderKey, 'easy');
 });

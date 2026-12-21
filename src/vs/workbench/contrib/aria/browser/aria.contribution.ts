@@ -27,7 +27,6 @@ import { SyncDescriptor } from '../../../../platform/instantiation/common/descri
 import { localize } from '../../../../nls.js';
 
 import { AriaModeManager } from './ariaModeManager.js';
-import { AriaModeStatusBarContribution } from './ariaStatusBar.contribution.js';
 import { AriaAccountStatusContribution } from './ariaAccountStatus.contribution.js';
 import { AriaRailFlyoutContribution } from './ariaRailFlyout.contribution.js';
 import { AriaStartPagePane } from './ariaStartPage/ariaStartPagePane.js';
@@ -38,7 +37,6 @@ const workbenchRegistry = Registry.as<IWorkbenchContributionsRegistry>(Workbench
 
 // Mode infrastructure
 workbenchRegistry.registerWorkbenchContribution(AriaModeManager, LifecyclePhase.Restored);
-workbenchRegistry.registerWorkbenchContribution(AriaModeStatusBarContribution, LifecyclePhase.Restored);
 workbenchRegistry.registerWorkbenchContribution(AriaAccountStatusContribution, LifecyclePhase.Restored);
 workbenchRegistry.registerWorkbenchContribution(AriaRailFlyoutContribution, LifecyclePhase.Restored);
 

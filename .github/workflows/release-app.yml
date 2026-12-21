@@ -447,11 +447,13 @@ jobs:
         shell: bash
         run: |
           VER="${GITHUB_REF_NAME#qoka-v}"
-          gh release create "${GITHUB_REF_NAME}" --title "Qoka ${VER}" --notes "Qoka ${VER}" 2>/dev/null || true
+          # A new release starts as a PRE-RELEASE: it is checked first, then made Latest by hand
+          # (gh release edit <tag> --prerelease=false --latest) and only then put on qoka.org.
+          gh release create "${GITHUB_REF_NAME}" --title "Qoka ${VER}" --notes "Qoka ${VER}" --prerelease 2>/dev/null || true
           for f in artifacts/*; do gh release upload "${GITHUB_REF_NAME}" "$f" --clobber; done
           # Publish the release (a re-tag can leave it as an unlisted draft, whose
-          # assets 404 for anonymous download / the qoka.org buttons).
-          gh release edit "${GITHUB_REF_NAME}" --draft=false --latest 2>/dev/null || true
+          # assets 404 for anonymous download / the qoka.org buttons). It stays a pre-release.
+          gh release edit "${GITHUB_REF_NAME}" --draft=false 2>/dev/null || true
 
       # Self-hosted Mac: remove the signing keychain (restoring the keychain search
       # list) and the work folder, which holds the injected API key, even on failure.

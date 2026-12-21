@@ -118,9 +118,6 @@ const LOGIN_SKIPPED_FLAG = 'aria.login.skipped';
  *  user back to the login screen. Value = the project's folder URI. After a
  *  successful login the overlay consumes it and reopens that project. */
 const SIGNIN_RETURN_TO = 'aria.signin.returnTo';
-/** Set (localStorage) when the user explicitly clicks a Mode card. Until then the
- *  picker shows NEITHER mode selected (rather than the config default). */
-const MODE_CHOSEN_FLAG = 'aria.mode.chosen';
 
 /** Per-window-session guard so an auto-reopen that somehow lands back on an EMPTY
  *  workbench (e.g. the recent folder was deleted) can't spin in a reopen loop.
@@ -1101,20 +1098,14 @@ class AriaStartedOverlayContribution extends Disposable implements IWorkbenchCon
 		textCol.style.justifyContent = 'center';
 
 		const title = document.createElement('h1');
-		title.textContent = mode === 'easy'
-			? 'Qoka - Easy Mode'
-			: mode === 'advanced'
-				? 'Qoka - Advanced Mode'
-				: 'Welcome to Qoka';
+		title.textContent = 'Welcome to Qoka';
 		title.style.fontSize = '32px';
 		title.style.fontWeight = '300';
 		title.style.margin = '0 0 8px 0';
 		textCol.appendChild(title);
 
 		const subtitle = document.createElement('p');
-		subtitle.textContent = mode === ''
-			? 'Choose a mode below, then pick or create a project to begin.'
-			: 'Pick or create a project to begin.';
+		subtitle.textContent = 'Pick or create a project to begin.';
 		subtitle.style.fontSize = '14px';
 		subtitle.style.opacity = '0.7';
 		subtitle.style.margin = '0';
@@ -1126,7 +1117,8 @@ class AriaStartedOverlayContribution extends Disposable implements IWorkbenchCon
 
 		// Signed-in banner intentionally not rendered (login is being retired; the
 		// picker no longer shows account info at the top).
-		this.renderModeSection(content, mode);
+		// One mode (Easy): no mode choice here; the project choices take its place.
+		if (mode !== 'easy') { void this.commandService.executeCommand(ARIA_SET_MODE_COMMAND, 'easy'); }
 		this.renderStartSection(content);
 		void this.renderRecentProjects(content);
 	}
@@ -1333,11 +1325,6 @@ class AriaStartedOverlayContribution extends Disposable implements IWorkbenchCon
 		try { return localStorage.getItem(LOGIN_SKIPPED_FLAG) === '1'; } catch { return false; }
 	}
 
-	/** Whether the user has explicitly picked a Mode (vs. the config default). */
-	private modeExplicitlyChosen(): boolean {
-		try { return localStorage.getItem(MODE_CHOSEN_FLAG) === '1'; } catch { return false; }
-	}
-
 	/** "Continue without signing in": remember the choice and re-render so the
 	 *  overlay proceeds to the AI/mode/project picker without a session. */
 	private continueWithoutSignIn(): void {
@@ -1458,93 +1445,12 @@ class AriaStartedOverlayContribution extends Disposable implements IWorkbenchCon
 		banner.appendChild(out);
 	}
 
-	private renderModeSection(parent: HTMLElement, currentMode: AriaMode): void {
-		const heading = document.createElement('h2');
-		heading.textContent = 'Mode';
-		heading.style.fontSize = '16px';
-		heading.style.fontWeight = '600';
-		heading.style.margin = '0 0 12px 0';
-		heading.style.opacity = '0.85';
-		parent.appendChild(heading);
-
-		const grid = document.createElement('div');
-		grid.style.display = 'grid';
-		grid.style.gridTemplateColumns = '1fr 1fr';
-		grid.style.gap = '12px';
-		grid.style.marginBottom = '12px';
-		parent.appendChild(grid);
-
-		const cards: { mode: 'easy' | 'advanced'; card: HTMLButtonElement }[] = [];
-		// Paint one card as picked (blue) and the other neutral. The current mode is painted
-		// by default (Easy is the default), and clicking a card repaints it immediately.
-		const paintSelection = (picked: 'easy' | 'advanced' | null): void => {
-			for (const entry of cards) {
-				const on = entry.mode === picked;
-				entry.card.style.background = on
-					? 'var(--vscode-button-background, rgba(0, 122, 204, 0.9))'
-					: 'rgba(127, 127, 127, 0.06)';
-				entry.card.style.color = on
-					? 'var(--vscode-button-foreground, #fff)'
-					: 'var(--vscode-foreground, #cccccc)';
-			}
-		};
-
-		const makeCard = (mode: 'easy' | 'advanced', label: string, detail: string): void => {
-			const card = document.createElement('button');
-			card.style.display = 'flex';
-			card.style.flexDirection = 'column';
-			card.style.gap = '8px';
-			card.style.padding = '16px 18px';
-			card.style.border = '1px solid rgba(127, 127, 127, 0.2)';
-			card.style.borderRadius = '6px';
-			card.style.background = 'rgba(127, 127, 127, 0.06)';
-			card.style.color = 'var(--vscode-foreground, #cccccc)';
-			card.style.cursor = 'pointer';
-			card.style.fontFamily = 'inherit';
-			card.style.textAlign = 'left';
-			card.style.transition = 'background 80ms ease, color 80ms ease';
-
-			const titleEl = document.createElement('div');
-			titleEl.textContent = label;
-			titleEl.style.fontSize = '16px';
-			titleEl.style.fontWeight = '600';
-			card.appendChild(titleEl);
-
-			const detailEl = document.createElement('span');
-			detailEl.textContent = detail;
-			detailEl.style.fontSize = '13px';
-			detailEl.style.opacity = '0.85';
-			card.appendChild(detailEl);
-
-			card.onclick = (e) => {
-				e.stopPropagation();
-				// Highlight the clicked card at once (the reload into the project is
-				// what actually applies the mode; this is immediate visual feedback).
-				paintSelection(mode);
-				try { localStorage.setItem(MODE_CHOSEN_FLAG, '1'); } catch { /* ignore */ }
-				void this.commandService.executeCommand(ARIA_SET_MODE_COMMAND, mode);
-			};
-
-			cards.push({ mode, card });
-			grid.appendChild(card);
-		};
-
-		makeCard('easy', 'Easy', 'Simplified UI focused on chat and the research side panels.');
-		makeCard('advanced', 'Advanced', 'Full IDE layout with drag-and-resize panels and every VS Code feature.');
-		// Show the current mode as selected by DEFAULT (Easy is the default), so the picker
-		// reflects the active mode instead of an empty selection. Clicking a card switches the
-		// highlight and applies that mode; the highlight also survives the overlay re-render.
-		if (currentMode === 'easy' || currentMode === 'advanced') {
-			paintSelection(currentMode);
-		}
-	}
-
 	private renderStartSection(parent: HTMLElement): void {
 		const heading = document.createElement('h2');
 		heading.textContent = 'Start';
 		heading.style.fontSize = '16px';
 		heading.style.fontWeight = '600';
-		heading.style.margin = '32px 0 12px 0';
+		heading.style.margin = '0 0 12px 0';
 		heading.style.opacity = '0.85';
 		parent.appendChild(heading);
 
