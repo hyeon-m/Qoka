@@ -2,14 +2,18 @@
 	"nameShort": "Qoka",
 	"nameLong": "Qoka (beta)",
 	"applicationName": "qoka",
-	"ariaVersion": "0.4.25",
+	"ariaVersion": "0.4.26",
 	"updateUrl": "https://qoka.org",
 	"quality": "stable",
 	"downloadUrl": "https://qoka.org/download",
 	"configurationDefaults": {
 		"git.ignoreMissingGitWarning": true,
 		"terminal.integrated.enablePersistentSessions": false,
-		"terminal.integrated.hideOnStartup": "always"
+		"terminal.integrated.hideOnStartup": "always",
+		"remote.otherPortsAttributes": { "onAutoForward": "silent" },
+		"extensions.ignoreRecommendations": true,
+		"git.openRepositoryInParentFolders": "never",
+		"workbench.tips.enabled": false
 	},
 	"extensionEnabledApiProposals": {
 		"openai.chatgpt": [

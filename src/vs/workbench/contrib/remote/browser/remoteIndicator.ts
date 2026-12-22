@@ -556,8 +556,9 @@ export class RemoteStatusIndicator extends Disposable implements IWorkbenchContr
 			}
 		}
 
-		this.renderRemoteStatusIndicator(RemoteStatusIndicator.DEFAULT_REMOTE_STATUS_LABEL, nls.localize('noHost.tooltip', "Open a Remote Window"));
-		return;
+		// Qoka: a window on this computer shows no remote button; it is there only on a server.
+		this.remoteStatusEntry?.dispose();
+		this.remoteStatusEntry = undefined;
 	}
 
 	private renderRemoteStatusIndicator(initialText: string, initialTooltip?: string | MarkdownString, command?: string, showProgress?: boolean): void {
